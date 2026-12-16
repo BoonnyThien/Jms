@@ -503,12 +503,13 @@ fn execute_sequence(
                         };
 
                         if let Err(err) = app.clipboard().write_text(code.clone()) {
+                            let err_msg = err.to_string();
                             logger::append_log(
                                 &app,
                                 "ERROR",
-                                &format!("Clipboard write failed at step {}: {err}", idx + 1),
+                                &format!("Clipboard write failed at step {}: {err_msg}", idx + 1),
                             );
-                            let _ = app.emit("playback-error", err);
+                            let _ = app.emit("playback-error", err_msg);
                             break 'cycle;
                         }
 

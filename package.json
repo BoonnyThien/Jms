@@ -1,6 +1,6 @@
 {
   "name": "coordinate-auto-clicker",
-  "version": "1.0.0",
+  "version": "3.0.0",
   "description": "Coordinate Auto-Clicker - Tự động click theo tọa độ",
   "type": "module",
   "scripts": {

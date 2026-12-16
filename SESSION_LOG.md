@@ -56,6 +56,7 @@
 * **Thời gian:** `2026-12-16 23:45 (+07:00)`
 * **Nhánh:** `feat/tauri-v2-react`
 * **Rollback To (Trước phiên):** `fecd487`
+* **Checkpoint (Sau phiên):** `cdd1089`
 * **Tóm tắt thay đổi:**
   * Thêm plugin `tauri-plugin-global-shortcut` và `tauri-plugin-clipboard-manager` vào `package.json`, `src-tauri/Cargo.toml`, `src-tauri/capabilities/default.json` và `src-tauri/src/lib.rs`.
   * Mở rộng `src-tauri/src/input.rs` (`single_click`, `double_click`, `right_click`, `send_paste_shortcut` Ctrl+V cô lập Win32 `SendInput` / Linux X11 `xdotool`) và thêm `src-tauri/src/storage.rs` lưu `settings.json` và `code_queue.json` trong `app_data_dir()`.
@@ -70,4 +71,19 @@
 * **Lệnh khôi phục về trạng thái trước Phiên #3:**
   ```bash
   git reset --hard fecd487
+  ```
+
+---
+
+## Phiên #4 — Cấu hình Release CI/CD (Windows `.exe`/`.msi` & Linux `.AppImage`/`.deb`), Merge `main` & Tag `v3.0.0`
+* **Thời gian:** `2026-12-17 00:02 (+07:00)`
+* **Nhánh:** `feat/tauri-v2-react` $\rightarrow$ `main`
+* **Rollback To (Trước phiên):** `cdd1089` (trên nhánh tính năng) / `da38ee1` (trên `main` trước khi merge)
+* **Tóm tắt thay đổi:**
+  * Tạo `.github/workflows/release.yml` dùng `tauri-apps/tauri-action@v1` để build song song 2 nền tảng: `windows-latest` (`--bundles nsis,msi` + binary `.exe`) và `ubuntu-22.04` (`--bundles deb,appimage`).
+  * Đồng bộ phiên bản `3.0.0` tại `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`.
+  * Hợp nhất nhánh `feat/tauri-v2-react` vào `main`, đẩy lên `origin/main` và phát hành tag `v3.0.0`.
+* **Lệnh khôi phục `main` về bản cũ trước merge (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard da38ee1
   ```

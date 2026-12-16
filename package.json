@@ -2,47 +2,29 @@
   "name": "coordinate-auto-clicker",
   "version": "1.0.0",
   "description": "Coordinate Auto-Clicker - Tự động click theo tọa độ",
-  "main": "src/main/main.js",
+  "type": "module",
   "scripts": {
-    "dev": "concurrently -k \"vite --port 5173\" \"wait-on http://localhost:5173 && electron .\"",
-    "build": "vite build && electron-builder --win",
-    "vite:dev": "vite --port 5173",
-    "electron:dev": "electron ."
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri"
   },
   "dependencies": {
-    "koffi": "^2.16.2",
-    "vue": "^3.5.13"
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-os": "^2.4.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^5.2.3",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^5.2.0",
     "autoprefixer": "^10.4.21",
-    "concurrently": "^9.1.2",
-    "electron": "^35.1.2",
-    "electron-builder": "^25.1.8",
     "postcss": "^8.5.3",
     "tailwindcss": "^3.4.17",
     "typescript": "^6.0.3",
-    "vite": "^6.3.5",
-    "vue-tsc": "^3.2.9",
-    "wait-on": "^8.0.3"
-  },
-  "build": {
-    "appId": "com.autoclicker.app",
-    "productName": "Coordinate Auto-Clicker",
-    "directories": {
-      "output": "out"
-    },
-    "files": [
-      "src/main/**/*",
-      "dist/**/*"
-    ],
-    "win": {
-      "target": "nsis",
-      "icon": null
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true
-    }
+    "vite": "^6.3.5"
   }
 }

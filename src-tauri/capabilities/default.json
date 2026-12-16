@@ -11,7 +11,12 @@
     "core:window:allow-cursor-position",
     "core:window:allow-outer-position",
     "core:window:allow-scale-factor",
+    "clipboard-manager:allow-read-text",
+    "clipboard-manager:allow-write-text",
     "dialog:default",
+    "global-shortcut:allow-is-registered",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-unregister",
     "os:default"
   ]
 }

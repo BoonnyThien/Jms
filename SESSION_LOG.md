@@ -35,6 +35,7 @@
 * **Thời gian:** `2026-12-16 21:40 (+07:00)`
 * **Nhánh:** `feat/tauri-v2-react`
 * **Rollback To (Trước phiên):** `c348877`
+* **Checkpoint (Sau phiên):** `fecd487`
 * **Tóm tắt thay đổi:**
   * Thêm Quy tắc #6 vào `AGENTS.md` (bắt buộc lưu commit checkpoint + ghi `SESSION_LOG.md` sau mỗi phiên chat và ghi log runtime vào `app_data_dir()/logs`).
   * Tạo `SESSION_LOG.md` lưu lịch sử các phiên và lệnh khôi phục.
@@ -47,4 +48,26 @@
 * **Lệnh khôi phục về trạng thái trước Phiên #2:**
   ```bash
   git reset --hard c348877
+  ```
+
+---
+
+## Phiên #3 — Nút nổi (FAB), Phím tắt tùy chỉnh & Mode Dán mã 12 số (List 1 ↔ List 2)
+* **Thời gian:** `2026-12-16 23:45 (+07:00)`
+* **Nhánh:** `feat/tauri-v2-react`
+* **Rollback To (Trước phiên):** `fecd487`
+* **Tóm tắt thay đổi:**
+  * Thêm plugin `tauri-plugin-global-shortcut` và `tauri-plugin-clipboard-manager` vào `package.json`, `src-tauri/Cargo.toml`, `src-tauri/capabilities/default.json` và `src-tauri/src/lib.rs`.
+  * Mở rộng `src-tauri/src/input.rs` (`single_click`, `double_click`, `right_click`, `send_paste_shortcut` Ctrl+V cô lập Win32 `SendInput` / Linux X11 `xdotool`) và thêm `src-tauri/src/storage.rs` lưu `settings.json` và `code_queue.json` trong `app_data_dir()`.
+  * Tạo thanh **Nút nổi (FAB)** `src/components/FloatingControls.tsx` (hỗ trợ kéo-thả, thu gọn nút tròn 46×46px, chuyển đổi 2 mode rõ ràng: `Click vị trí` và `Dán mã 12 số`).
+  * Tạo **List nổi 12 số** `src/components/FloatingCodeList.tsx` + `src/utils/codeFormat.ts`: nhập/dán dãy số đủ 12 số tự xuống dòng ở List 1, tự copy+paste và chuyển sang List 2, khi chạy hết tự đẩy toàn bộ từ List 2 quay lại List 1.
+  * Tạo **Cài phím tắt tùy chỉnh** `src/components/HotkeySettings.tsx` + `src/utils/hotkeys.ts` và cập nhật `src/components/MacroPanel.tsx`, `src/hooks/useDraggable.ts`, `src/App.tsx`, `src/services/tauriApi.ts`, `src/types/macro.ts`.
+* **Kiểm tra:**
+  * `npm --prefix Jms run build` (`tsc --noEmit && vite build`) đạt `0` lỗi (`43 modules`).
+  * Kiểm thử E2E trên bản build production (`vite preview` + Headless Firefox WebDriver BiDi) đạt `8/8 PASS` (`0` lỗi console JS): FAB thu gọn/mở rộng, ghi & phát ở mode `Click vị trí`, gán phím tắt `F4` & khôi phục `F8`, chuyển mode `Dán mã`, tự ngắt 12 số/dòng từ chuỗi 36 số, chạy chu trình 3 mã (`List 1 -> paste -> List 2 -> đẩy về List 1`), Copy/Paste thủ công & ẩn/hiện panel từ FAB.
+  * Rà soát `src-tauri/src/` không có `.unwrap()` / `.expect()`.
+  * `cargo check` / `tauri build` trên Linux chưa thể hoàn tất do máy vẫn chưa cài gói `-dev` hệ thống (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `mingw-w64`).
+* **Lệnh khôi phục về trạng thái trước Phiên #3:**
+  ```bash
+  git reset --hard fecd487
   ```

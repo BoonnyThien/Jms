@@ -9,6 +9,7 @@ interface MacroPanelProps {
   steps: EditableStep[];
   isRecording: boolean;
   isPlaying: boolean;
+  isWebPreview?: boolean;
   playbackInfo: PlaybackInfo | null;
   errorMessage: string | null;
   onDismissError: () => void;
@@ -39,6 +40,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       steps,
       isRecording,
       isPlaying,
+      isWebPreview = false,
       playbackInfo,
       errorMessage,
       onDismissError,
@@ -158,6 +160,11 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
             >
               {statusText}
             </span>
+            {isWebPreview && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full font-mono bg-indigo-500/20 text-indigo-300">
+                Web Preview
+              </span>
+            )}
           </div>
           <button
             type="button"

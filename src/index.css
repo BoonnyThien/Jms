@@ -31,6 +31,10 @@ body,
   z-index: 1;
 }
 
+.overlay-root--web {
+  background: radial-gradient(circle at top right, #1e1b4b 0%, #090912 60%, #05050a 100%);
+}
+
 .recording-hint {
   position: fixed;
   top: 12px;

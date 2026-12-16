@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { MacroPanel } from './components/MacroPanel';
 import {
   executeSequence,
   getCursorViewportPos,
+  isDesktopRuntime,
   loadMacro,
   recordClick,
   saveMacro,
@@ -11,6 +11,7 @@ import {
   startRecording,
   stopPlayback,
   stopRecording,
+  subscribePlaybackEvents,
 } from './services/tauriApi';
 import type {
   EditableStep,
@@ -25,6 +26,7 @@ interface Ripple {
 }
 
 export default function App() {
+  const isDesktop = isDesktopRuntime();
   const panelRef = useRef<HTMLDivElement>(null);
   const nextStepIdRef = useRef(1);
   const nextRippleIdRef = useRef(1);
@@ -40,45 +42,23 @@ export default function App() {
 
   useEffect(() => {
     let disposed = false;
-    let unlistenStep: UnlistenFn | undefined;
-    let unlistenDone: UnlistenFn | undefined;
-    let unlistenError: UnlistenFn | undefined;
+    let cleanup: (() => void) | undefined;
 
-    const registerListeners = async () => {
+    const setup = async () => {
       try {
-        const stepUnlisten = await listen<PlaybackInfo>(
-          'playback-step',
-          (event) => {
-            setPlaybackInfo(event.payload);
+        const unlisten = await subscribePlaybackEvents({
+          onStep: (info) => setPlaybackInfo(info),
+          onDone: () => {
+            setIsPlaying(false);
+            setPlaybackInfo(null);
           },
-        );
-        if (disposed) {
-          stepUnlisten();
-          return;
-        }
-        unlistenStep = stepUnlisten;
-
-        const doneUnlisten = await listen('playback-done', () => {
-          setIsPlaying(false);
-          setPlaybackInfo(null);
+          onError: (message) => setErrorMessage(message),
         });
         if (disposed) {
-          doneUnlisten();
+          unlisten();
           return;
         }
-        unlistenDone = doneUnlisten;
-
-        const errorUnlisten = await listen<string>(
-          'playback-error',
-          (event) => {
-            setErrorMessage(event.payload);
-          },
-        );
-        if (disposed) {
-          errorUnlisten();
-          return;
-        }
-        unlistenError = errorUnlisten;
+        cleanup = unlisten;
       } catch (err) {
         if (!disposed) {
           setErrorMessage(String(err));
@@ -86,17 +66,17 @@ export default function App() {
       }
     };
 
-    void registerListeners();
+    void setup();
 
     return () => {
       disposed = true;
-      unlistenStep?.();
-      unlistenDone?.();
-      unlistenError?.();
+      cleanup?.();
     };
   }, []);
 
   useEffect(() => {
+    if (!isDesktop) return undefined;
+
     let cancelled = false;
 
     const updateClickThrough = async (ignore: boolean) => {
@@ -158,7 +138,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isRecording, isPlaying]);
+  }, [isDesktop, isRecording, isPlaying]);
 
   const handleDraggingChange = useCallback((dragging: boolean) => {
     isDraggingRef.current = dragging;
@@ -178,8 +158,12 @@ export default function App() {
     }, 700);
 
     const dpr = window.devicePixelRatio || 1;
-    const fallbackX = Math.round(event.screenX * dpr);
-    const fallbackY = Math.round(event.screenY * dpr);
+    const fallbackX = isDesktop
+      ? Math.round(event.screenX * dpr)
+      : Math.round(event.clientX);
+    const fallbackY = isDesktop
+      ? Math.round(event.screenY * dpr)
+      : Math.round(event.clientY);
 
     try {
       const recorded = await recordClick(fallbackX, fallbackY);
@@ -300,7 +284,12 @@ export default function App() {
   };
 
   return (
-    <div className="overlay-root" onClick={handleOverlayClick}>
+    <div
+      className={
+        isDesktop ? 'overlay-root' : 'overlay-root overlay-root--web'
+      }
+      onClick={handleOverlayClick}
+    >
       {ripples.map((ripple) => (
         <div
           key={ripple.id}
@@ -322,6 +311,7 @@ export default function App() {
         steps={steps}
         isRecording={isRecording}
         isPlaying={isPlaying}
+        isWebPreview={!isDesktop}
         playbackInfo={playbackInfo}
         errorMessage={errorMessage}
         onDismissError={() => setErrorMessage(null)}

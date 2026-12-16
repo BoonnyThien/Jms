@@ -1,4 +1,5 @@
 mod input;
+mod logger;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -108,28 +109,46 @@ fn get_cursor_viewport_pos(window: WebviewWindow) -> Result<ViewportPoint, Strin
     })
 }
 
+/// Return the runtime log file path inside `app_data_dir()/logs`.
+#[tauri::command]
+fn get_log_file_path(app: AppHandle) -> Result<String, String> {
+    let path = logger::log_file_path(&app)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// Enable recording mode and allow the overlay to capture global clicks.
 #[tauri::command]
-fn start_recording(window: WebviewWindow, state: State<'_, AppState>) -> Result<bool, String> {
+fn start_recording(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
     if state.is_playing.load(Ordering::SeqCst) {
         return Ok(false);
     }
     state.is_recording.store(true, Ordering::SeqCst);
     set_window_click_through(&window, false)?;
+    logger::append_log(&app, "INFO", "Recording started");
     Ok(true)
 }
 
 /// Disable recording mode and restore click-through overlay behavior.
 #[tauri::command]
-fn stop_recording(window: WebviewWindow, state: State<'_, AppState>) -> Result<bool, String> {
+fn stop_recording(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
     state.is_recording.store(false, Ordering::SeqCst);
     set_window_click_through(&window, true)?;
+    logger::append_log(&app, "INFO", "Recording stopped");
     Ok(true)
 }
 
 /// Record a click, pass the click through to the OS underneath, and restore recording capture.
 #[tauri::command]
 async fn record_click(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     fallback_x: i32,
@@ -159,7 +178,12 @@ async fn record_click(
         set_window_click_through(&window, false)?;
     }
 
-    click_result?;
+    if let Err(err) = click_result {
+        logger::append_log(&app, "ERROR", &format!("record_click({x}, {y}) failed: {err}"));
+        return Err(err);
+    }
+
+    logger::append_log(&app, "INFO", &format!("Recorded click at ({x}, {y})"));
 
     Ok(Some(MacroStep {
         step: 0,
@@ -199,6 +223,7 @@ fn execute_sequence(
     let is_playing = Arc::clone(&state.is_playing);
     let stop_requested = Arc::clone(&state.stop_requested);
     let total = sequence.len();
+    logger::append_log(&app, "INFO", &format!("Playback started ({total} steps)"));
 
     std::thread::spawn(move || {
         for (idx, step) in sequence.iter().enumerate() {
@@ -223,6 +248,11 @@ fn execute_sequence(
             }
 
             if let Err(err) = input::click_at(step.x, step.y) {
+                logger::append_log(
+                    &app,
+                    "ERROR",
+                    &format!("Playback click failed at step {}: {err}", idx + 1),
+                );
                 let _ = app.emit("playback-error", err);
                 break;
             }
@@ -231,6 +261,7 @@ fn execute_sequence(
         is_playing.store(false, Ordering::SeqCst);
         stop_requested.store(false, Ordering::SeqCst);
         let _ = set_window_click_through(&window, true);
+        logger::append_log(&app, "INFO", "Playback finished");
         let _ = app.emit("playback-done", ());
     });
 
@@ -239,8 +270,9 @@ fn execute_sequence(
 
 /// Signal the running playback worker to stop.
 #[tauri::command]
-fn stop_playback(state: State<'_, AppState>) -> Result<bool, String> {
+fn stop_playback(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
     state.stop_requested.store(true, Ordering::SeqCst);
+    logger::append_log(&app, "INFO", "Playback stop requested");
     Ok(true)
 }
 
@@ -269,8 +301,10 @@ async fn save_macro(app: AppHandle, steps: Vec<MacroStep>) -> Result<Option<Stri
             .map_err(|err| format!("Failed to serialize macro steps: {err}"))?;
         std::fs::write(&path, content)
             .map_err(|err| format!("Failed to write macro file: {err}"))?;
+        let saved = path.to_string_lossy().into_owned();
+        logger::append_log(&app, "INFO", &format!("Saved macro ({} steps) to {saved}", steps.len()));
 
-        Ok(Some(path.to_string_lossy().into_owned()))
+        Ok(Some(saved))
     })
     .await
     .map_err(|err| format!("Save macro task failed: {err}"))?
@@ -300,6 +334,11 @@ async fn load_macro(app: AppHandle) -> Result<Option<Vec<MacroStep>>, String> {
             .map_err(|err| format!("Failed to read macro file: {err}"))?;
         let steps: Vec<MacroStep> = serde_json::from_str(&data)
             .map_err(|err| format!("Invalid macro JSON format: {err}"))?;
+        logger::append_log(
+            &app,
+            "INFO",
+            &format!("Loaded macro ({} steps) from {}", steps.len(), path.display()),
+        );
 
         Ok(Some(steps))
     })
@@ -315,6 +354,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_os::init())
         .setup(|app| {
+            logger::append_log(app.handle(), "INFO", "Application started");
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_ignore_cursor_events(true);
             }
@@ -323,6 +363,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_click_through,
             get_cursor_viewport_pos,
+            get_log_file_path,
             start_recording,
             stop_recording,
             record_click,

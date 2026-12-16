@@ -35,6 +35,10 @@ Mọi thay đổi mã nguồn do agent thực hiện trên repo này phải tuâ
    * Luôn tóm tắt kế hoạch và liệt kê chính xác danh sách tệp sẽ tạo/sửa trước khi ghi đè mã nguồn.
    * Chỉ chỉnh sửa trong phạm vi thư mục/tệp được yêu cầu; không tự ý định dạng lại toàn bộ dự án.
    * Không tự ý thay đổi cấu hình đóng gói trong `src-tauri/tauri.conf.json`, thêm dependency trong `src-tauri/Cargo.toml`, hoặc mở rộng quyền trong `src-tauri/capabilities/*.json` trừ khi người dùng yêu cầu trực tiếp.
+6. **Ghi Log & Điểm Khôi phục cho Mỗi Phiên Chat (`SESSION_LOG.md`):**
+   * Trước khi bắt đầu sửa mã nguồn trong một phiên chat, kiểm tra commit gốc hiện tại (`git rev-parse --short HEAD`) để dùng làm mốc hoàn tác.
+   * Sau khi hoàn tất công việc của phiên chat, tạo commit checkpoint trên nhánh tính năng và ghi bổ sung 1 bản ghi mới vào `SESSION_LOG.md` gồm: thời gian, nhánh Git, commit trước (`Rollback To`), commit sau (`Checkpoint`), tóm tắt thay đổi, danh sách tệp tác động, kết quả kiểm tra và lệnh khôi phục (`git reset --hard <commit>` hoặc `git revert <commit>`).
+   * Mọi hành động runtime trong ứng dụng Tauri cũng phải ghi log có timestamp vào thư mục `app.path().app_data_dir().join("logs")` (không ghi vào thư mục mã nguồn).
 
 ---
 

@@ -137,28 +137,28 @@ export function KeyComboChip({
           'Bấm để nhấn tổ hợp phím mới (Esc để hủy) hoặc chọn nhanh từ menu'
         }
         className={[
-          'inline-flex items-center justify-center gap-1 rounded-md border font-mono transition-all truncate max-w-full',
+          'ctrl-btn inline-flex items-center justify-center gap-1 rounded-md border font-mono truncate max-w-full',
           compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-1 text-[11px]',
           isCapturing
-            ? 'bg-indigo-500/35 text-indigo-100 border-indigo-400 animate-pulse shadow-[0_0_0_2px_rgba(99,102,241,0.2)]'
+            ? 'bg-indigo-500/40 text-indigo-50 border-indigo-400 animate-pulse shadow-[0_0_0_2px_rgba(99,102,241,0.28)]'
             : warning
-              ? 'bg-amber-500/20 text-amber-200 border-amber-400/60 hover:bg-amber-500/30'
+              ? 'bg-amber-500/25 text-amber-100 border-amber-400/70 hover:bg-amber-500/35'
               : isNone
-                ? 'bg-white/[0.03] text-white/40 border-white/10 hover:bg-white/10 hover:text-white/75'
-                : 'bg-indigo-500/15 text-indigo-200 border-indigo-400/30 hover:bg-indigo-500/25',
-          disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer',
+                ? 'bg-[#141727] text-slate-400 border-slate-600/40 hover:bg-[#1d2238] hover:text-slate-200'
+                : 'bg-[#19203a] text-indigo-100 border-indigo-400/45 hover:bg-[#232c4f]',
+          disabled ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer',
         ].join(' ')}
       >
         <span className="truncate">
           {isCapturing ? 'Nhấn tổ hợp phím...' : label}
         </span>
-        {!isCapturing && <span className="text-[8px] opacity-60">▾</span>}
+        {!isCapturing && <span className="text-[8px] opacity-75">▾</span>}
       </button>
 
       {isCapturing && (
         <div
           ref={menuRef}
-          className="glass-card fixed z-[100030] w-[178px] rounded-xl p-1.5 border border-indigo-400/30 shadow-2xl"
+          className="glass-card glass-card--popover fixed z-[100030] w-[184px] rounded-xl p-1.5 border border-indigo-400/45 shadow-2xl"
           style={{ left: `${menuPos.left}px`, top: `${menuPos.top}px` }}
           onMouseDown={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}

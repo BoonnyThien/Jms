@@ -2,6 +2,12 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  color-scheme: dark;
+  --spring-bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-smooth: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 /* ─── Global Transparent Overlay ─────────────────────── */
 *,
 *::before,
@@ -19,6 +25,7 @@ body,
   background: transparent !important;
   overflow: hidden;
   font-family: 'Inter', system-ui, sans-serif;
+  color: #f1f5f9;
 }
 
 .overlay-root {
@@ -40,9 +47,9 @@ body,
   top: 12px;
   left: 50%;
   transform: translateX(-50%);
-  background: rgba(15, 15, 25, 0.8);
+  background: rgba(12, 14, 24, 0.94);
   backdrop-filter: blur(12px);
-  border: 1px solid rgba(244, 63, 94, 0.3);
+  border: 1px solid rgba(244, 63, 94, 0.45);
   padding: 8px 20px;
   border-radius: 999px;
   z-index: 99998;
@@ -79,7 +86,7 @@ body,
     opacity: 1;
   }
   50% {
-    opacity: 0.4;
+    opacity: 0.45;
   }
 }
 
@@ -87,32 +94,73 @@ body,
   animation: pulse-rec 1s ease-in-out infinite;
 }
 
-/* ─── Glassmorphism Card ──────────────────────────────── */
+/* ─── Glassmorphism Card (High-Contrast Dark Surface) ─── */
 .glass-card {
-  background: rgba(12, 12, 20, 0.88);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(12, 14, 24, 0.95);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  border: 1px solid rgba(148, 163, 184, 0.18);
   box-shadow:
-    0 8px 32px rgba(0, 0, 0, 0.55),
-    0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+    0 12px 36px rgba(0, 0, 0, 0.65),
+    0 1px 0 0 rgba(255, 255, 255, 0.08) inset;
+  color: #f1f5f9;
+  transition:
+    transform 0.22s var(--spring-bounce),
+    opacity 0.2s var(--ease-smooth),
+    box-shadow 0.2s var(--ease-smooth),
+    border-color 0.2s var(--ease-smooth);
 }
 
-/* ─── Step Input Fields ──────────────────────────────── */
+.glass-card--popover {
+  background: rgba(13, 16, 28, 0.98);
+  border-color: rgba(129, 140, 248, 0.4);
+  box-shadow:
+    0 16px 42px rgba(0, 0, 0, 0.78),
+    0 0 0 1px rgba(255, 255, 255, 0.07) inset;
+}
+
+.glass-card--dragging {
+  transform: scale(1.012);
+  box-shadow:
+    0 20px 52px rgba(0, 0, 0, 0.75),
+    0 0 0 1px rgba(129, 140, 248, 0.45) inset;
+}
+
+.glass-card--ghost {
+  opacity: 0.72;
+  pointer-events: none !important;
+  border-style: dashed !important;
+  border-color: rgba(56, 189, 248, 0.5) !important;
+  box-shadow:
+    0 6px 24px rgba(14, 165, 233, 0.18),
+    0 0 0 1px rgba(56, 189, 248, 0.15) inset;
+}
+
+/* ─── Step Input Fields & Select Popups ──────────────── */
 .step-input {
   width: 100%;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(20, 23, 39, 0.96);
+  border: 1px solid rgba(148, 163, 184, 0.24);
   border-radius: 6px;
-  color: rgba(255, 255, 255, 0.8);
+  color: #f1f5f9;
   font-size: 11px;
   font-family: 'Inter', monospace;
   font-variant-numeric: tabular-nums;
   padding: 3px 6px;
   text-align: center;
   outline: none;
-  transition: all 0.15s ease;
+  transition:
+    transform 0.2s var(--spring-bounce),
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    box-shadow 0.16s ease;
   -moz-appearance: textfield;
+}
+
+.ui-minimal .step-input {
+  font-size: 10px;
+  padding: 2px 4px;
+  border-radius: 5px;
 }
 
 .step-input::-webkit-inner-spin-button,
@@ -122,34 +170,144 @@ body,
 }
 
 .step-input:hover:not(:disabled) {
-  border-color: rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(129, 140, 248, 0.55);
+  background: rgba(28, 32, 54, 0.98);
+  transform: scale(1.02);
 }
 
 .step-input:focus:not(:disabled) {
-  border-color: rgba(99, 102, 241, 0.5);
-  background: rgba(99, 102, 241, 0.08);
-  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.15);
+  border-color: rgba(129, 140, 248, 0.85);
+  background: rgba(30, 35, 62, 1);
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.28);
+  transform: scale(1.025);
 }
 
 .step-input:disabled {
-  opacity: 0.35;
+  background: rgba(15, 18, 30, 0.72);
+  color: #64748b;
+  border-color: rgba(148, 163, 184, 0.12);
   cursor: not-allowed;
 }
 
-/* ─── Control Buttons ─────────────────────────────────── */
+select.step-input {
+  background-color: #141727;
+  color: #f1f5f9;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+
+select.step-input option {
+  background-color: #121524;
+  color: #f8fafc;
+}
+
+select.step-input option:disabled {
+  background-color: #0d0f1a;
+  color: #64748b;
+}
+
+@keyframes wheel-tick-up {
+  0% {
+    transform: translateY(-2.5px) scale(1.08);
+    border-color: rgba(56, 189, 248, 0.9);
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.28);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes wheel-tick-down {
+  0% {
+    transform: translateY(2.5px) scale(1.08);
+    border-color: rgba(167, 139, 250, 0.9);
+    box-shadow: 0 0 0 2px rgba(167, 139, 250, 0.28);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+  }
+}
+
+.wheel-bump-up {
+  animation: wheel-tick-up 0.18s var(--spring-bounce);
+}
+
+.wheel-bump-down {
+  animation: wheel-tick-down 0.18s var(--spring-bounce);
+}
+
+/* ─── Tactile Spring Control Buttons & Chips ──────────── */
 .ctrl-btn {
   backdrop-filter: blur(8px);
-  transition: all 0.15s ease;
+  transition:
+    transform 0.22s var(--spring-bounce),
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    box-shadow 0.18s ease,
+    filter 0.16s ease;
+}
+
+.ctrl-btn:hover:not(:disabled) {
+  transform: translateY(-1.5px) scale(1.03);
+  filter: brightness(1.08);
 }
 
 .ctrl-btn:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: translateY(1px) scale(0.93);
+}
+
+.palette-chip {
+  transition:
+    transform 0.22s var(--spring-bounce),
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.16s ease;
+}
+
+.palette-chip:hover:not(:disabled) {
+  transform: translateY(-2px) scale(1.045);
+  box-shadow: 0 4px 12px rgba(99, 102, 241, 0.25);
+}
+
+.palette-chip:active:not(:disabled) {
+  transform: translateY(1px) scale(0.93);
+}
+
+.step-row {
+  transition:
+    transform 0.2s var(--spring-bounce),
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.step-row:hover {
+  background-color: rgba(255, 255, 255, 0.055);
+  transform: translateX(2px);
+}
+
+.step-row--dragging {
+  transform: scale(0.985);
+  opacity: 0.45;
+  background-color: rgba(99, 102, 241, 0.14);
+}
+
+.drag-handle {
+  transition: transform 0.2s var(--spring-bounce), color 0.15s ease;
+}
+
+.drag-handle:hover:not(:disabled) {
+  transform: scale(1.18);
+  color: #e2e8f0;
+}
+
+.drag-handle:active:not(:disabled) {
+  transform: scale(0.9);
 }
 
 /* ─── Scrollbar ───────────────────────────────────────── */
 .step-list::-webkit-scrollbar {
-  width: 4px;
+  width: 5px;
 }
 
 .step-list::-webkit-scrollbar-track {
@@ -157,12 +315,12 @@ body,
 }
 
 .step-list::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
-  border-radius: 2px;
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 3px;
 }
 
 .step-list::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.2);
+  background: rgba(148, 163, 184, 0.4);
 }
 
 /* ─── Snap Magnetic Guide Lines ───────────────────────── */
@@ -171,7 +329,7 @@ body,
   top: 0;
   bottom: 0;
   width: 1px;
-  border-left: 1px dashed rgba(56, 189, 248, 0.75);
+  border-left: 1px dashed rgba(56, 189, 248, 0.8);
   pointer-events: none;
   z-index: 100040;
 }
@@ -181,7 +339,7 @@ body,
   left: 0;
   right: 0;
   height: 1px;
-  border-top: 1px dashed rgba(56, 189, 248, 0.75);
+  border-top: 1px dashed rgba(56, 189, 248, 0.8);
   pointer-events: none;
   z-index: 100040;
 }

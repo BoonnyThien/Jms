@@ -67,13 +67,13 @@ export function HistorySettings({
             }
           }}
           placeholder="Tên lịch sử mới (để trống tự đặt)..."
-          className="flex-1 rounded-lg bg-white/[0.05] border border-white/10 focus:border-indigo-400/60 outline-none px-2.5 py-1.5 text-xs text-white/90 placeholder:text-white/25 disabled:opacity-40"
+          className="flex-1 rounded-lg bg-[#141727] border border-slate-600/45 focus:border-indigo-400 outline-none px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-400 disabled:opacity-45"
         />
         <button
           type="button"
           onClick={handleCreate}
           disabled={disabled}
-          className="ctrl-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-500/25 text-indigo-200 hover:bg-indigo-500/35 border border-indigo-400/30 disabled:opacity-30 disabled:cursor-not-allowed flex-shrink-0"
+          className="ctrl-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-500/30 text-indigo-100 hover:bg-indigo-500/40 border border-indigo-400/45 disabled:opacity-35 disabled:cursor-not-allowed flex-shrink-0"
           title="Tạo lịch sử mới, lưu lại và chuyển sang tab Bước Macro"
         >
           + Thêm mới
@@ -83,10 +83,10 @@ export function HistorySettings({
       {/* History list */}
       <div className="step-list flex-1 overflow-y-auto min-h-0 space-y-1.5 pr-0.5">
         {items.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-8 text-white/25">
+          <div className="flex flex-col items-center justify-center py-8 text-slate-300">
             <span className="text-2xl mb-1.5">🕘</span>
             <span className="text-xs">Chưa có lịch sử nào</span>
-            <span className="text-[10px] mt-1 text-white/15">
+            <span className="text-[10px] mt-1 text-slate-400">
               Nhấn "+ Thêm mới" để tạo và lưu quy trình bước macro
             </span>
           </div>
@@ -99,10 +99,10 @@ export function HistorySettings({
               <div
                 key={item.id}
                 className={[
-                  'flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-lg border transition-all',
+                  'step-row flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-lg border',
                   isActive
-                    ? 'bg-indigo-500/15 border-indigo-400/35'
-                    : 'bg-white/[0.03] border-white/5 hover:bg-white/[0.06]',
+                    ? 'bg-indigo-500/20 border-indigo-400/50'
+                    : 'bg-[#141727]/85 border-slate-700/45 hover:bg-[#1a1f36]',
                 ].join(' ')}
               >
                 {isEditing ? (
@@ -159,7 +159,7 @@ export function HistorySettings({
                           </span>
                         )}
                       </div>
-                      <span className="text-[10px] text-white/40 font-mono">
+                      <span className="text-[10px] text-slate-400 font-mono">
                         {item.steps.length} bước
                       </span>
                     </button>
@@ -169,7 +169,7 @@ export function HistorySettings({
                         type="button"
                         disabled={disabled}
                         onClick={() => handleStartRename(item)}
-                        className="w-6 h-6 flex items-center justify-center rounded bg-white/5 text-white/50 hover:bg-indigo-500/25 hover:text-indigo-200 text-xs disabled:opacity-30"
+                        className="ctrl-btn w-6 h-6 flex items-center justify-center rounded bg-slate-800 text-slate-300 hover:bg-indigo-500/30 hover:text-indigo-100 text-xs disabled:opacity-35"
                         title="Sửa tên lịch sử"
                         aria-label="Sửa tên lịch sử"
                       >
@@ -179,7 +179,7 @@ export function HistorySettings({
                         type="button"
                         disabled={disabled}
                         onClick={() => onDelete(item.id)}
-                        className="w-6 h-6 flex items-center justify-center rounded bg-white/5 text-white/40 hover:bg-rose-500/25 hover:text-rose-300 text-xs disabled:opacity-30"
+                        className="ctrl-btn w-6 h-6 flex items-center justify-center rounded bg-slate-800 text-slate-300 hover:bg-rose-500/30 hover:text-rose-200 text-xs disabled:opacity-35"
                         title="Xóa lịch sử"
                         aria-label="Xóa lịch sử"
                       >

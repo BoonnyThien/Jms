@@ -7,12 +7,15 @@ import type {
   RunMode,
   SnapGuideLines,
   ToolbarButtonId,
+  UiSizeMode,
 } from '../types/macro';
 
 interface FloatingControlsProps {
   pos: Point2D;
   peerRefs?: React.RefObject<HTMLDivElement | null>[];
   snapEnabled: boolean;
+  uiSize: UiSizeMode;
+  ghostMode: boolean;
   compact: boolean;
   orientation: FabOrientation;
   toolbarOrder: ToolbarButtonId[];
@@ -25,13 +28,20 @@ interface FloatingControlsProps {
   listOpen: boolean;
   list1Count: number;
   hasBatchCodes: boolean;
-  hotkeysSummary: { playPause: string; toggleMode: string; emergencyStop: string };
+  hotkeysSummary: {
+    playPause: string;
+    toggleMode: string;
+    emergencyStop: string;
+    toggleGhost: string;
+  };
   onPositionChange: (pos: Point2D) => void;
   onDraggingChange: (dragging: boolean) => void;
   onSnapGuidesChange?: (guides: SnapGuideLines | null) => void;
   onToggleCompact: () => void;
   onToggleOrientation: () => void;
   onToggleSnap: (enabled: boolean) => void;
+  onToggleUiSize: () => void;
+  onToggleGhostMode: () => void;
   onToolbarOrderChange: (order: ToolbarButtonId[]) => void;
   onToggleButtonVisibility: (id: ToolbarButtonId) => void;
   onToggleMode: () => void;
@@ -57,6 +67,8 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
       pos: initialPos,
       peerRefs = [],
       snapEnabled,
+      uiSize,
+      ghostMode,
       compact,
       orientation,
       toolbarOrder,
@@ -76,6 +88,8 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
       onToggleCompact,
       onToggleOrientation,
       onToggleSnap,
+      onToggleUiSize,
+      onToggleGhostMode,
       onToolbarOrderChange,
       onToggleButtonVisibility,
       onToggleMode,
@@ -91,7 +105,7 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
     const localRef = useRef<HTMLDivElement>(null);
     useImperativeHandle(forwardedRef, () => localRef.current as HTMLDivElement);
 
-    const { pos, startDrag, wasClick } = useFloatingSnap({
+    const { pos, isDragging, startDrag, wasClick } = useFloatingSnap({
       initialPos,
       selfRef: localRef,
       peerRefs,
@@ -118,6 +132,7 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
     const isPaused = playbackStatus === 'paused';
     const isBusy = isPlaying || isPaused;
     const isVertical = orientation === 'vertical';
+    const isMinimal = uiSize === 'minimal';
 
     // Close customize panel automatically if playback starts running
     useEffect(() => {
@@ -178,24 +193,33 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
 
     const ringClass =
       isRecording || isPlaying
-        ? 'ring-2 ring-rose-500/80 shadow-[0_0_20px_rgba(244,63,94,0.35)]'
+        ? 'ring-2 ring-rose-500/85 shadow-[0_0_22px_rgba(244,63,94,0.38)]'
         : isPaused
-          ? 'ring-2 ring-amber-400/80 shadow-[0_0_20px_rgba(245,158,11,0.3)]'
-          : runMode === 'code_paste'
-            ? 'ring-1 ring-indigo-400/50'
-            : 'ring-1 ring-emerald-400/40';
+          ? 'ring-2 ring-amber-400/85 shadow-[0_0_22px_rgba(245,158,11,0.32)]'
+          : ghostMode
+            ? 'ring-2 ring-sky-400/70 shadow-[0_0_18px_rgba(56,189,248,0.28)]'
+            : runMode === 'code_paste'
+              ? 'ring-1 ring-indigo-400/55'
+              : 'ring-1 ring-emerald-400/45';
 
     if (compact) {
+      const circleSize = isMinimal ? 38 : 46;
       return (
         <div
           ref={localRef}
           id="floating-fab"
-          className={`glass-card fixed z-[100001] flex items-center justify-center rounded-full select-none cursor-grab active:cursor-grabbing transition-shadow ${ringClass}`}
+          className={[
+            'glass-card fixed z-[100001] flex items-center justify-center rounded-full select-none cursor-grab active:cursor-grabbing',
+            isDragging ? 'glass-card--dragging' : '',
+            ringClass,
+          ]
+            .filter(Boolean)
+            .join(' ')}
           style={{
             left: `${pos.x}px`,
             top: `${pos.y}px`,
-            width: '46px',
-            height: '46px',
+            width: `${circleSize}px`,
+            height: `${circleSize}px`,
           }}
           title="Kéo để di chuyển • Click để Phát/Tạm dừng • Chuột phải để mở rộng"
           onMouseDown={(event) => {
@@ -219,7 +243,7 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
           }}
           onClick={(event) => event.stopPropagation()}
         >
-          <span className="text-sm font-bold text-white">
+          <span className="text-sm font-bold text-slate-100">
             {isRecording ? '●' : isPlaying ? '⏸' : '▶'}
           </span>
           <button
@@ -230,7 +254,7 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
               event.stopPropagation();
               onToggleCompact();
             }}
-            className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-indigo-500 text-[9px] text-white flex items-center justify-center shadow"
+            className="ctrl-btn absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-indigo-500 text-[9px] text-white flex items-center justify-center shadow"
             title="Mở rộng thanh nút nổi"
             aria-label="Mở rộng thanh nút nổi"
           >
@@ -240,6 +264,10 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
       );
     }
 
+    const pillPadding = isMinimal
+      ? 'px-2 py-0.5 text-[10px]'
+      : 'px-2.5 py-1 text-[11px]';
+
     const renderToolbarButton = (id: ToolbarButtonId) => {
       const isHidden = hiddenButtons.includes(id);
       if (isHidden && !customizeOpen) return null;
@@ -248,10 +276,10 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
         'relative flex items-center',
         isVertical ? 'w-full' : '',
         customizeOpen
-          ? 'ring-1 ring-dashed ring-indigo-400/50 rounded-full p-0.5 cursor-grab active:cursor-grabbing'
+          ? 'ring-1 ring-dashed ring-indigo-400/55 rounded-full p-0.5 cursor-grab active:cursor-grabbing'
           : '',
         draggedBtnId === id ? 'opacity-50 scale-95' : '',
-        isHidden && customizeOpen ? 'opacity-40' : '',
+        isHidden && customizeOpen ? 'opacity-45' : '',
       ]
         .filter(Boolean)
         .join(' ');
@@ -282,12 +310,12 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
             }}
             disabled={!customizeOpen && disabled}
             className={[
-              `ctrl-btn flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all ${btnWidthClass}`,
+              `ctrl-btn flex items-center gap-1 ${pillPadding} rounded-full font-semibold ${btnWidthClass}`,
               disabled
-                ? 'bg-white/5 text-white/25 cursor-not-allowed'
+                ? 'bg-slate-900/60 text-slate-500 cursor-not-allowed'
                 : runMode === 'code_paste'
-                  ? 'bg-indigo-500/25 text-indigo-200 hover:bg-indigo-500/35 border border-indigo-400/30'
-                  : 'bg-white/5 text-white/70 hover:bg-white/10',
+                  ? 'bg-indigo-500/30 text-indigo-100 hover:bg-indigo-500/40 border border-indigo-400/40'
+                  : 'bg-slate-800/85 text-slate-200 hover:bg-slate-700/90 border border-slate-600/35',
             ].join(' ')}
             title={`Chuyển chế độ (${hotkeysSummary.toggleMode})`}
             aria-label="Chuyển chế độ hoạt động"
@@ -307,14 +335,14 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
               }}
               disabled={!customizeOpen && disabled}
               className={[
-                `ctrl-btn flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all ${btnWidthClass}`,
+                `ctrl-btn flex items-center gap-1 ${pillPadding} rounded-full font-semibold ${btnWidthClass}`,
                 isPlaying
-                  ? 'bg-amber-500/25 text-amber-200 hover:bg-amber-500/35'
+                  ? 'bg-amber-500/30 text-amber-100 hover:bg-amber-500/40 border border-amber-400/40'
                   : isPaused
-                    ? 'bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/35'
+                    ? 'bg-emerald-500/30 text-emerald-100 hover:bg-emerald-500/40 border border-emerald-400/40'
                     : disabled
-                      ? 'bg-white/5 text-white/20 cursor-not-allowed'
-                      : 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30',
+                      ? 'bg-slate-900/60 text-slate-500 cursor-not-allowed'
+                      : 'bg-emerald-500/25 text-emerald-100 hover:bg-emerald-500/35 border border-emerald-400/35',
               ].join(' ')}
               title={`Phát / Tạm dừng (${hotkeysSummary.playPause})`}
               aria-label={isPlaying ? 'Tạm dừng' : isPaused ? 'Tiếp tục' : 'Phát'}
@@ -326,7 +354,7 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
               <button
                 type="button"
                 onClick={onStopPlayback}
-                className={`ctrl-btn flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-rose-500/30 text-rose-100 hover:bg-rose-500/45 border border-rose-400/40 ${btnWidthClass}`}
+                className={`ctrl-btn flex items-center gap-1 ${pillPadding} rounded-full font-semibold bg-rose-500/35 text-rose-100 hover:bg-rose-500/50 border border-rose-400/45 ${btnWidthClass}`}
                 title={`Ngắt khẩn cấp ngay (${hotkeysSummary.emergencyStop})`}
                 aria-label="Ngắt hẳn"
               >
@@ -346,12 +374,12 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
             }}
             disabled={!customizeOpen && disabled}
             className={[
-              `ctrl-btn flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all ${btnWidthClass}`,
+              `ctrl-btn flex items-center gap-1 ${pillPadding} rounded-full font-semibold ${btnWidthClass}`,
               isRecording
-                ? 'bg-rose-500/30 text-rose-200 animate-pulse-rec'
+                ? 'bg-rose-500/35 text-rose-100 animate-pulse-rec border border-rose-400/50'
                 : disabled
-                  ? 'bg-white/5 text-white/20 cursor-not-allowed'
-                  : 'bg-rose-500/15 text-rose-300 hover:bg-rose-500/25',
+                  ? 'bg-slate-900/60 text-slate-500 cursor-not-allowed'
+                  : 'bg-rose-500/20 text-rose-200 hover:bg-rose-500/30 border border-rose-400/30',
             ].join(' ')}
             title="Ghi / Dừng ghi tọa độ"
             aria-label={isRecording ? 'Dừng ghi' : 'Bắt đầu ghi'}
@@ -368,10 +396,10 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
               if (!customizeOpen) onToggleList();
             }}
             className={[
-              `ctrl-btn flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all ${btnWidthClass}`,
+              `ctrl-btn flex items-center gap-1 ${pillPadding} rounded-full font-semibold ${btnWidthClass}`,
               listOpen
-                ? 'bg-sky-500/25 text-sky-200 border border-sky-400/30'
-                : 'bg-white/5 text-white/65 hover:bg-white/10',
+                ? 'bg-sky-500/30 text-sky-100 border border-sky-400/45'
+                : 'bg-slate-800/85 text-slate-200 hover:bg-slate-700/90 border border-slate-600/35',
             ].join(' ')}
             title="Hiện / Ẩn cửa sổ List Mã 12 Số"
             aria-label="Hiện hoặc ẩn List mã"
@@ -390,10 +418,10 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
             }}
             disabled={!customizeOpen && disabled}
             className={[
-              `ctrl-btn flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all ${btnWidthClass}`,
+              `ctrl-btn flex items-center gap-1 ${pillPadding} rounded-full font-semibold ${btnWidthClass}`,
               disabled
-                ? 'bg-white/5 text-white/20 cursor-not-allowed'
-                : 'bg-amber-500/15 text-amber-200 hover:bg-amber-500/25',
+                ? 'bg-slate-900/60 text-slate-500 cursor-not-allowed'
+                : 'bg-amber-500/25 text-amber-100 hover:bg-amber-500/35 border border-amber-400/35',
             ].join(' ')}
             title="Reset toàn bộ lô mã về List 1"
             aria-label="Reset lô mã"
@@ -427,7 +455,7 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
                 event.stopPropagation();
                 onToggleButtonVisibility(id);
               }}
-              className="ml-0.5 w-4 h-4 rounded-full bg-white/10 hover:bg-white/20 text-[9px] text-white/80 flex items-center justify-center flex-shrink-0"
+              className="ctrl-btn ml-0.5 w-4 h-4 rounded-full bg-slate-700 hover:bg-slate-600 text-[9px] text-slate-100 flex items-center justify-center flex-shrink-0"
               title={isHidden ? `Hiện nút ${BUTTON_LABELS[id]}` : `Ẩn nút ${BUTTON_LABELS[id]}`}
             >
               {isHidden ? '👁' : '−'}
@@ -442,10 +470,16 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
         ref={localRef}
         id="floating-fab"
         className={[
-          'glass-card fixed z-[100001] flex gap-1 select-none transition-shadow',
+          'glass-card fixed z-[100001] flex gap-1 select-none',
+          isMinimal ? 'ui-minimal' : '',
+          isDragging ? 'glass-card--dragging' : '',
           isVertical
-            ? 'flex-col items-stretch p-2 rounded-2xl min-w-[144px]'
-            : 'flex-row items-center px-2 py-1.5 rounded-full',
+            ? isMinimal
+              ? 'flex-col items-stretch p-1.5 rounded-xl min-w-[126px]'
+              : 'flex-col items-stretch p-2 rounded-2xl min-w-[144px]'
+            : isMinimal
+              ? 'flex-row items-center px-1.5 py-1 rounded-full'
+              : 'flex-row items-center px-2 py-1.5 rounded-full',
           ringClass,
         ].join(' ')}
         style={{
@@ -455,16 +489,18 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
         onMouseDown={(event) => event.stopPropagation()}
         onClick={(event) => event.stopPropagation()}
       >
-        <div className={`flex items-center justify-between gap-1 ${isVertical ? 'border-b border-white/10 pb-1 mb-0.5' : ''}`}>
+        <div
+          className={`flex items-center justify-between gap-1 ${isVertical ? 'border-b border-slate-700/50 pb-1 mb-0.5' : ''}`}
+        >
           <div
             onMouseDown={startDrag}
-            className="px-1.5 py-1 text-white/45 hover:text-white/85 cursor-grab active:cursor-grabbing text-xs"
+            className="drag-handle px-1.5 py-1 text-slate-400 hover:text-white cursor-grab active:cursor-grabbing text-xs"
             title="Kéo tự do thanh nút nổi (Shift+kéo nút để sắp xếp)"
           >
             ⠿
           </div>
           {isVertical && (
-            <span className="text-[10px] text-white/40 font-semibold pr-1">
+            <span className="text-[10px] text-slate-400 font-semibold pr-1">
               Thanh nổi
             </span>
           )}
@@ -473,20 +509,50 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
         {/* Ordered customizable buttons */}
         {toolbarOrder.map((id) => renderToolbarButton(id))}
 
-        {/* Utility buttons: Rotate, Customize, MacroPanel, Compact */}
+        {/* Utility buttons: Ghost Mode, Minimal Size, Rotate, Customize, MacroPanel, Compact */}
         <div
           className={[
             'flex items-center gap-1',
             isVertical
-              ? 'pt-1 mt-0.5 border-t border-white/10 justify-between'
-              : 'pl-0.5 border-l border-white/10',
+              ? 'pt-1 mt-0.5 border-t border-slate-700/50 justify-between flex-wrap'
+              : 'pl-1 border-l border-slate-700/50',
           ].join(' ')}
         >
           <button
             type="button"
+            onClick={onToggleGhostMode}
+            className={[
+              `ctrl-btn rounded-full font-semibold ${isMinimal ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-1 text-[11px]'}`,
+              ghostMode
+                ? 'bg-sky-500/35 text-sky-100 border border-sky-400/65 shadow-[0_0_10px_rgba(56,189,248,0.3)]'
+                : 'bg-slate-800/85 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-600/35',
+            ].join(' ')}
+            title={`Chế độ hiển thị xuyên chuột — giữ nguyên bảng hiển thị nhưng bấm xuyên xuống app nền (${hotkeysSummary.toggleGhost || 'Ctrl+Shift+G'})`}
+            aria-label="Xuyên chuột"
+          >
+            👻{ghostMode ? ' Xuyên' : ''}
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleUiSize}
+            className={[
+              `ctrl-btn rounded-full ${isMinimal ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-1 text-[11px]'}`,
+              isMinimal
+                ? 'bg-violet-500/30 text-violet-100 border border-violet-400/50'
+                : 'bg-slate-800/85 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-600/35',
+            ].join(' ')}
+            title={isMinimal ? 'Đang ở size tối giản (bấm để về size chuẩn)' : 'Chuyển sang size tối giản gọn màn hình'}
+            aria-label="Kích cỡ tối giản"
+          >
+            {isMinimal ? '◧' : '◨'}
+          </button>
+
+          <button
+            type="button"
             onClick={onToggleOrientation}
             disabled={isPlaying}
-            className="ctrl-btn px-2 py-1 rounded-full text-[11px] bg-white/5 text-white/60 hover:bg-white/10 hover:text-white disabled:opacity-30"
+            className="ctrl-btn px-2 py-1 rounded-full text-[11px] bg-slate-800/85 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-600/35 disabled:opacity-35"
             title={isVertical ? 'Xoay thanh nút ngang' : 'Xoay thanh nút dọc'}
             aria-label="Xoay ngang dọc thanh nổi"
           >
@@ -498,10 +564,10 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
             onClick={() => setCustomizeOpen((prev) => !prev)}
             disabled={isPlaying}
             className={[
-              'ctrl-btn px-2 py-1 rounded-full text-[11px] transition-all disabled:opacity-30',
+              'ctrl-btn px-2 py-1 rounded-full text-[11px] disabled:opacity-35',
               customizeOpen
-                ? 'bg-indigo-500/30 text-indigo-200 border border-indigo-400/40'
-                : 'bg-white/5 text-white/60 hover:bg-white/10 hover:text-white',
+                ? 'bg-indigo-500/35 text-indigo-100 border border-indigo-400/55'
+                : 'bg-slate-800/85 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-600/35',
             ].join(' ')}
             title="Sắp xếp kéo-thả thứ tự, ẩn/hiện nút & bật snap dính cạnh"
             aria-label="Tùy biến thanh nút nổi"
@@ -513,10 +579,10 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
             type="button"
             onClick={onTogglePanel}
             className={[
-              'ctrl-btn px-2 py-1 rounded-full text-[11px] transition-all',
+              'ctrl-btn px-2 py-1 rounded-full text-[11px]',
               panelOpen
-                ? 'bg-white/15 text-white'
-                : 'bg-white/5 text-white/60 hover:bg-white/10 hover:text-white',
+                ? 'bg-slate-700 text-white border border-slate-500/50'
+                : 'bg-slate-800/85 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-600/35',
             ].join(' ')}
             title="Hiện / Ẩn bảng bước Macro & Phím tắt"
             aria-label="Hiện hoặc ẩn bảng chính"
@@ -527,7 +593,7 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
           <button
             type="button"
             onClick={onToggleCompact}
-            className="ctrl-btn px-2 py-1 rounded-full text-[11px] bg-white/5 text-white/50 hover:bg-white/10 hover:text-white"
+            className="ctrl-btn px-2 py-1 rounded-full text-[11px] bg-slate-800/85 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-600/35"
             title="Thu gọn thành nút nổi tròn"
             aria-label="Thu gọn thành nút tròn"
           >
@@ -539,23 +605,23 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
         {customizeOpen && (
           <div
             className={[
-              'glass-card absolute z-[100005] w-[225px] rounded-xl p-2.5 border border-indigo-400/30 shadow-2xl text-[11px] space-y-2',
+              'glass-card glass-card--popover absolute z-[100005] w-[238px] rounded-xl p-2.5 border border-indigo-400/40 shadow-2xl text-[11px] space-y-2',
               isVertical ? 'left-full ml-2 top-0' : 'top-full mt-2 right-0',
             ].join(' ')}
             onMouseDown={(event) => event.stopPropagation()}
             onClick={(event) => event.stopPropagation()}
           >
-            <div className="flex items-center justify-between text-white/80 font-semibold border-b border-white/10 pb-1">
+            <div className="flex items-center justify-between text-slate-100 font-semibold border-b border-slate-700/60 pb-1">
               <span>Tùy biến thanh nổi</span>
               <button
                 type="button"
                 onClick={() => setCustomizeOpen(false)}
-                className="text-white/40 hover:text-white text-xs"
+                className="text-slate-400 hover:text-white text-xs"
               >
                 ✕
               </button>
             </div>
-            <div className="text-[10px] text-indigo-200/75">
+            <div className="text-[10px] text-indigo-200/85">
               Kéo trực tiếp các nút trên thanh để đổi thứ tự, hoặc bấm ẩn/hiện:
             </div>
             <div className="space-y-1">
@@ -564,9 +630,9 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
                 return (
                   <label
                     key={id}
-                    className="flex items-center justify-between px-1.5 py-1 rounded bg-white/[0.03] hover:bg-white/[0.06] cursor-pointer"
+                    className="flex items-center justify-between px-2 py-1 rounded bg-[#15182b] hover:bg-[#1c2038] cursor-pointer border border-slate-700/40"
                   >
-                    <span className="text-white/80">{BUTTON_LABELS[id]}</span>
+                    <span className="text-slate-100">{BUTTON_LABELS[id]}</span>
                     <input
                       type="checkbox"
                       checked={visible}
@@ -577,15 +643,35 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
                 );
               })}
             </div>
-            <label className="flex items-center justify-between pt-1.5 border-t border-white/10 cursor-pointer text-white/75">
-              <span>Snap dính cạnh panel</span>
-              <input
-                type="checkbox"
-                checked={snapEnabled}
-                onChange={(event) => onToggleSnap(event.target.checked)}
-                className="accent-indigo-500"
-              />
-            </label>
+            <div className="pt-1.5 border-t border-slate-700/60 space-y-1.5">
+              <label className="flex items-center justify-between cursor-pointer text-slate-200">
+                <span>Snap dính cạnh panel</span>
+                <input
+                  type="checkbox"
+                  checked={snapEnabled}
+                  onChange={(event) => onToggleSnap(event.target.checked)}
+                  className="accent-indigo-500"
+                />
+              </label>
+              <label className="flex items-center justify-between cursor-pointer text-slate-200">
+                <span>Kích cỡ tối giản</span>
+                <input
+                  type="checkbox"
+                  checked={isMinimal}
+                  onChange={onToggleUiSize}
+                  className="accent-violet-500"
+                />
+              </label>
+              <label className="flex items-center justify-between cursor-pointer text-sky-200">
+                <span>👻 Xuyên chuột (giữ hiển thị)</span>
+                <input
+                  type="checkbox"
+                  checked={ghostMode}
+                  onChange={onToggleGhostMode}
+                  className="accent-sky-500"
+                />
+              </label>
+            </div>
           </div>
         )}
       </div>

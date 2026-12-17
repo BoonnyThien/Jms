@@ -19,6 +19,7 @@ pub struct HotkeyBindings {
     pub toggle_record: String,
     pub toggle_mode: String,
     pub paste_next: String,
+    pub toggle_ghost: String,
 }
 
 impl Default for HotkeyBindings {
@@ -29,6 +30,7 @@ impl Default for HotkeyBindings {
             toggle_record: "F7".to_string(),
             toggle_mode: "F6".to_string(),
             paste_next: "F10".to_string(),
+            toggle_ghost: "Ctrl+Shift+G".to_string(),
         }
     }
 }
@@ -86,6 +88,8 @@ pub struct LayoutConfig {
     pub code_list_pos: Point2D,
     pub code_list_open: bool,
     pub snap_enabled: bool,
+    pub ui_size: String, // "standard" | "minimal"
+    pub ghost_mode: bool,
 }
 
 impl Default for LayoutConfig {
@@ -102,6 +106,8 @@ impl Default for LayoutConfig {
             code_list_pos: Point2D { x: 472.0, y: 76.0 },
             code_list_open: false,
             snap_enabled: true,
+            ui_size: "standard".to_string(),
+            ghost_mode: false,
         }
     }
 }
@@ -270,6 +276,9 @@ fn normalize_layout(layout: &mut LayoutConfig) {
 
     if layout.fab_orientation != "vertical" {
         layout.fab_orientation = "horizontal".to_string();
+    }
+    if layout.ui_size != "minimal" {
+        layout.ui_size = "standard".to_string();
     }
 }
 

@@ -32,6 +32,7 @@ export function useFloatingSnap({
   onSnapGuidesChange,
 }: UseFloatingSnapOptions) {
   const [pos, setPos] = useState<Point2D>(initialPos);
+  const [isDragging, setIsDragging] = useState(false);
   const posRef = useRef<Point2D>(initialPos);
   const startCursorRef = useRef<Point2D>({ x: 0, y: 0 });
   const offsetRef = useRef<Point2D>({ x: 0, y: 0 });
@@ -143,6 +144,7 @@ export function useFloatingSnap({
     const finishDrag = () => {
       if (!draggingRef.current) return;
       draggingRef.current = false;
+      setIsDragging(false);
       onDraggingChange?.(false);
       onSnapGuidesChange?.(null);
       if (movedDistanceRef.current > 2) {
@@ -164,6 +166,7 @@ export function useFloatingSnap({
   const startDrag = (event: React.MouseEvent<HTMLElement> | React.PointerEvent<HTMLElement>) => {
     if (event.button !== 0) return;
     draggingRef.current = true;
+    setIsDragging(true);
     movedDistanceRef.current = 0;
     startCursorRef.current = { x: event.clientX, y: event.clientY };
     offsetRef.current = {
@@ -175,5 +178,5 @@ export function useFloatingSnap({
 
   const wasClick = () => movedDistanceRef.current < 5;
 
-  return { pos, startDrag, wasClick };
+  return { pos, isDragging, startDrag, wasClick };
 }

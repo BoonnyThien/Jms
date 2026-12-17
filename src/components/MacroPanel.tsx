@@ -21,16 +21,20 @@ import type {
   RunMode,
   SnapGuideLines,
   StepAction,
+  UiSizeMode,
 } from '../types/macro';
 import { isNoneKeyCombo, normalizeAccelerator } from '../utils/hotkeys';
 import { HistorySettings } from './HistorySettings';
 import { HotkeySettings } from './HotkeySettings';
 import { KeyComboChip } from './KeyComboChip';
+import { NumberWheelInput } from './NumberWheelInput';
 
 interface MacroPanelProps {
   pos: Point2D;
   collapsed: boolean;
   snapEnabled: boolean;
+  uiSize: UiSizeMode;
+  ghostMode: boolean;
   peerRefs?: React.RefObject<HTMLDivElement | null>[];
   steps: EditableStep[];
   runMode: RunMode;
@@ -53,6 +57,8 @@ interface MacroPanelProps {
   onPositionChange: (pos: Point2D) => void;
   onToggleCollapsed: () => void;
   onToggleSnap: (enabled: boolean) => void;
+  onToggleUiSize: () => void;
+  onToggleGhostMode: () => void;
   onSnapGuidesChange?: (guides: SnapGuideLines | null) => void;
   onStartRecording: () => void;
   onStopRecording: () => void;
@@ -122,6 +128,8 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       pos: initialPos,
       collapsed: isCollapsed,
       snapEnabled,
+      uiSize,
+      ghostMode,
       peerRefs = [],
       steps,
       runMode,
@@ -131,13 +139,21 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       playbackInfo,
       hotkeys,
       conflicts,
+      history,
+      activeHistoryId,
       elevationStatus,
       errorMessage,
       onDismissError,
       onRelaunchAsAdmin,
+      onCreateHistory,
+      onSelectHistory,
+      onRenameHistory,
+      onDeleteHistory,
       onPositionChange,
       onToggleCollapsed,
       onToggleSnap,
+      onToggleUiSize,
+      onToggleGhostMode,
       onSnapGuidesChange,
       onStartRecording,
       onStopRecording,
@@ -156,19 +172,13 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       onCapturingKeyChange,
       onDraggingChange,
       onClosePanel,
-      history,
-      activeHistoryId,
-      onCreateHistory,
-      onSelectHistory,
-      onRenameHistory,
-      onDeleteHistory,
     },
     forwardedRef,
   ) {
     const localRef = useRef<HTMLDivElement>(null);
     useImperativeHandle(forwardedRef, () => localRef.current as HTMLDivElement);
 
-    const { pos, startDrag } = useFloatingSnap({
+    const { pos, isDragging, startDrag } = useFloatingSnap({
       initialPos,
       selfRef: localRef,
       peerRefs,
@@ -233,6 +243,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
     const isBusy = isPlaying || isPaused;
     // IMPORTANT: PAUSED unlocks editing steps, delays, keys, and buttons!
     const isEditLocked = isRecording || isPlaying;
+    const isMinimal = uiSize === 'minimal';
 
     const progressPercent =
       playbackInfo && playbackInfo.total > 0
@@ -244,7 +255,9 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       : isPlaying
         ? 'Đang phát'
         : isPaused
-          ? 'Tạm dừng (Có thể sửa)'
+          ? isMinimal
+            ? 'Tạm dừng'
+            : 'Tạm dừng (Có thể sửa)'
           : 'Sẵn sàng';
 
     const statusDotClass = isRecording
@@ -256,10 +269,10 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
           : 'bg-emerald-500';
 
     const statusBadgeClass = isRecording
-      ? 'bg-rose-500/15 text-rose-400'
+      ? 'bg-rose-500/20 text-rose-200 border border-rose-400/35'
       : isBusy
-        ? 'bg-amber-500/15 text-amber-300'
-        : 'bg-white/5 text-white/35';
+        ? 'bg-amber-500/20 text-amber-200 border border-amber-400/35'
+        : 'bg-slate-800/90 text-slate-300 border border-slate-600/40';
 
     const computeDropIndex = useCallback(
       (clientX: number, clientY: number, allowOutside = false): number | null => {
@@ -373,6 +386,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
     }, [updateDropIndex, updateDragPaletteBlock, updateDragRowIndex]);
 
     const handleHeaderMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
+      if (ghostMode) return;
       if ((event.target as HTMLElement).closest('button')) return;
       startDrag(event);
     };
@@ -383,6 +397,9 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       !adminWarningDismissed;
 
     const playAccNorm = normalizeAccelerator(hotkeys.playPause);
+    const gridColsClass = isMinimal
+      ? 'grid-cols-[30px_72px_1fr_50px_54px]'
+      : 'grid-cols-[38px_86px_1fr_58px_62px]';
 
     return (
       <>
@@ -390,12 +407,15 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
           ref={localRef}
           id="macro-panel"
           className={[
-            'glass-card fixed rounded-2xl select-none z-[99999] transition-shadow duration-300 flex flex-col',
+            'glass-card fixed rounded-2xl select-none z-[99999] flex flex-col',
+            isMinimal ? 'ui-minimal' : '',
+            isDragging ? 'glass-card--dragging' : '',
+            ghostMode ? 'glass-card--ghost' : '',
             isRecording
-              ? 'ring-2 ring-rose-500/50 shadow-[0_0_30px_rgba(244,63,94,0.15)]'
+              ? 'ring-2 ring-rose-500/60 shadow-[0_0_30px_rgba(244,63,94,0.2)]'
               : '',
             isBusy
-              ? 'ring-2 ring-amber-500/40 shadow-[0_0_30px_rgba(245,158,11,0.1)]'
+              ? 'ring-2 ring-amber-500/45 shadow-[0_0_30px_rgba(245,158,11,0.15)]'
               : '',
           ]
             .filter(Boolean)
@@ -403,29 +423,43 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
           style={{
             left: `${pos.x}px`,
             top: `${pos.y}px`,
-            width: '520px',
-            maxHeight: '610px',
+            width: isMinimal ? '396px' : '520px',
+            maxHeight: isMinimal ? '420px' : '610px',
           }}
           onMouseDown={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}
         >
           {/* ═══════ HEADER (Drag Handle) ═══════ */}
           <div
-            className="flex items-center justify-between px-4 py-2.5 cursor-grab active:cursor-grabbing border-b border-white/5 flex-shrink-0"
+            className={[
+              'flex items-center justify-between border-b border-slate-700/45 flex-shrink-0',
+              isMinimal ? 'px-2.5 py-1.5' : 'px-4 py-2.5',
+              ghostMode ? 'cursor-default' : 'cursor-grab active:cursor-grabbing',
+            ].join(' ')}
             onMouseDown={handleHeaderMouseDown}
           >
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
               <div className={`w-2 h-2 rounded-full flex-shrink-0 ${statusDotClass}`} />
-              <span className="text-white/90 font-bold text-sm tracking-wide">
-                Macro Panel
+              <span
+                className={[
+                  'text-slate-100 font-bold tracking-wide flex-shrink-0',
+                  isMinimal ? 'text-xs' : 'text-sm',
+                ].join(' ')}
+              >
+                Macro
               </span>
               <span
                 className={`text-[10px] px-2 py-0.5 rounded-full font-mono truncate ${statusBadgeClass}`}
               >
                 {statusText}
               </span>
-              {isWebPreview && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded-full font-mono bg-indigo-500/20 text-indigo-300">
+              {ghostMode && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-sky-500/25 text-sky-200 border border-sky-400/45 flex-shrink-0">
+                  👻 Xuyên chuột
+                </span>
+              )}
+              {isWebPreview && !isMinimal && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded-full font-mono bg-indigo-500/25 text-indigo-200 border border-indigo-400/35">
                   Web Preview
                 </span>
               )}
@@ -433,21 +467,49 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
             <div className="flex items-center gap-1 flex-shrink-0">
               <button
                 type="button"
+                onClick={onToggleGhostMode}
+                className={[
+                  'ctrl-btn px-1.5 h-6 flex items-center justify-center rounded text-[10px]',
+                  ghostMode
+                    ? 'bg-sky-500/30 text-sky-100 border border-sky-400/50'
+                    : 'bg-slate-800/80 text-slate-300 hover:text-white border border-slate-600/40',
+                ].join(' ')}
+                title="Bật chế độ hiển thị xuyên chuột (tắt bằng thanh nút nổi hoặc phím tắt)"
+                aria-label="Xuyên chuột bảng Macro"
+              >
+                👻
+              </button>
+              <button
+                type="button"
+                onClick={onToggleUiSize}
+                className={[
+                  'ctrl-btn px-1.5 h-6 flex items-center justify-center rounded text-[10px]',
+                  isMinimal
+                    ? 'bg-violet-500/25 text-violet-100 border border-violet-400/45'
+                    : 'bg-slate-800/80 text-slate-300 hover:text-white border border-slate-600/40',
+                ].join(' ')}
+                title={isMinimal ? 'Chuyển sang size chuẩn' : 'Chuyển sang size tối giản'}
+                aria-label="Đổi kích cỡ tối giản"
+              >
+                {isMinimal ? '◧ Mini' : '◨ Size'}
+              </button>
+              <button
+                type="button"
                 onClick={() => onToggleSnap(!snapEnabled)}
                 className={[
-                  'px-1.5 h-6 flex items-center justify-center rounded text-[10px] transition-colors',
+                  'ctrl-btn px-1.5 h-6 flex items-center justify-center rounded text-[10px]',
                   snapEnabled
-                    ? 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
-                    : 'bg-white/5 text-white/35 hover:text-white/70',
+                    ? 'bg-sky-500/25 text-sky-100 border border-sky-400/40'
+                    : 'bg-slate-800/80 text-slate-400 hover:text-slate-100 border border-slate-600/35',
                 ].join(' ')}
                 title="Bật / Tắt tự hít dính cạnh khi kéo panel"
               >
-                🧲 Snap
+                🧲
               </button>
               <button
                 type="button"
                 onClick={onToggleCollapsed}
-                className="w-6 h-6 flex items-center justify-center rounded hover:bg-white/10 text-white/40 hover:text-white/70 transition-colors text-xs"
+                className="ctrl-btn w-6 h-6 flex items-center justify-center rounded hover:bg-slate-700/70 text-slate-300 hover:text-white text-xs"
                 aria-label={isCollapsed ? 'Mở rộng bảng' : 'Thu gọn bảng'}
               >
                 {isCollapsed ? '▼' : '─'}
@@ -455,7 +517,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
               <button
                 type="button"
                 onClick={onClosePanel}
-                className="w-6 h-6 flex items-center justify-center rounded hover:bg-white/10 text-white/40 hover:text-white/80 transition-colors text-xs"
+                className="ctrl-btn w-6 h-6 flex items-center justify-center rounded hover:bg-slate-700/70 text-slate-300 hover:text-white text-xs"
                 title="Ẩn bảng chính (mở lại qua nút ⚙ trên thanh nổi)"
                 aria-label="Đóng bảng chính"
               >
@@ -467,28 +529,35 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
           {!isCollapsed && (
             <div className="flex flex-col overflow-hidden flex-1">
               {/* ═══════ TABS ═══════ */}
-              <div className="flex items-center justify-between px-3 pt-2 pb-1.5 border-b border-white/5 flex-shrink-0">
+              <div
+                className={[
+                  'flex items-center justify-between border-b border-slate-700/45 flex-shrink-0',
+                  isMinimal ? 'px-2 pt-1.5 pb-1' : 'px-3 pt-2 pb-1.5',
+                ].join(' ')}
+              >
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
                     onClick={() => setActiveTab('steps')}
                     className={[
-                      'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all',
+                      'ctrl-btn rounded-lg font-semibold',
+                      isMinimal ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-[11px]',
                       activeTab === 'steps'
-                        ? 'bg-white/10 text-white'
-                        : 'text-white/45 hover:text-white/80',
+                        ? 'bg-slate-700/80 text-white border border-slate-500/40'
+                        : 'text-slate-400 hover:text-slate-100',
                     ].join(' ')}
                   >
-                    Bước Macro ({steps.length})
+                    {isMinimal ? `Bước (${steps.length})` : `Bước Macro (${steps.length})`}
                   </button>
                   <button
                     type="button"
                     onClick={() => setActiveTab('hotkeys')}
                     className={[
-                      'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1',
+                      'ctrl-btn rounded-lg font-semibold flex items-center gap-1',
+                      isMinimal ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-[11px]',
                       activeTab === 'hotkeys'
-                        ? 'bg-indigo-500/25 text-indigo-200'
-                        : 'text-white/45 hover:text-white/80',
+                        ? 'bg-indigo-500/30 text-indigo-100 border border-indigo-400/40'
+                        : 'text-slate-400 hover:text-slate-100',
                     ].join(' ')}
                   >
                     <span>⌨ Phím tắt</span>
@@ -500,10 +569,11 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                     type="button"
                     onClick={() => setActiveTab('history')}
                     className={[
-                      'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1',
+                      'ctrl-btn rounded-lg font-semibold flex items-center gap-1',
+                      isMinimal ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-[11px]',
                       activeTab === 'history'
-                        ? 'bg-sky-500/25 text-sky-200'
-                        : 'text-white/45 hover:text-white/80',
+                        ? 'bg-sky-500/30 text-sky-100 border border-sky-400/40'
+                        : 'text-slate-400 hover:text-slate-100',
                     ].join(' ')}
                   >
                     <span>🕘 Lịch sử ({history.length})</span>
@@ -515,8 +585,8 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                       className={[
                         'text-[10px] px-2 py-0.5 rounded-full font-mono',
                         elevationStatus.isElevated
-                          ? 'bg-emerald-500/15 text-emerald-300'
-                          : 'bg-amber-500/15 text-amber-300',
+                          ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/35'
+                          : 'bg-amber-500/20 text-amber-200 border border-amber-400/35',
                       ].join(' ')}
                     >
                       {elevationStatus.isElevated ? '🛡 Admin' : '⚠ User'}
@@ -526,13 +596,17 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                     className={[
                       'text-[10px] px-2 py-0.5 rounded-full font-medium',
                       runMode === 'code_paste'
-                        ? 'bg-indigo-500/20 text-indigo-300'
-                        : 'bg-emerald-500/15 text-emerald-300',
+                        ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/35'
+                        : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/35',
                     ].join(' ')}
                   >
                     {runMode === 'code_paste'
-                      ? '📋 Dán mã 12 số'
-                      : '🎯 Click vị trí'}
+                      ? isMinimal
+                        ? '📋 Mã'
+                        : '📋 Dán mã 12 số'
+                      : isMinimal
+                        ? '🎯 Click'
+                        : '🎯 Click vị trí'}
                   </span>
                 </div>
               </div>
@@ -564,18 +638,24 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
               ) : (
                 <>
                   {/* ═══════ CONTROLS BAR ═══════ */}
-                  <div className="flex items-center gap-1.5 px-3 py-2 border-b border-white/5 flex-shrink-0">
+                  <div
+                    className={[
+                      'flex items-center gap-1.5 border-b border-slate-700/45 flex-shrink-0',
+                      isMinimal ? 'px-2 py-1.5' : 'px-3 py-2',
+                    ].join(' ')}
+                  >
                     <button
                       type="button"
                       onClick={isRecording ? onStopRecording : onStartRecording}
                       disabled={isBusy}
                       className={[
-                        'ctrl-btn flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all',
+                        'ctrl-btn flex items-center gap-1 rounded-lg font-semibold',
+                        isMinimal ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1.5 text-xs',
                         isRecording
-                          ? 'bg-rose-500/25 text-rose-300 hover:bg-rose-500/35 animate-pulse-rec'
+                          ? 'bg-rose-500/30 text-rose-100 hover:bg-rose-500/40 animate-pulse-rec border border-rose-400/45'
                           : isBusy
-                            ? 'bg-white/5 text-white/20 cursor-not-allowed'
-                            : 'bg-rose-500/10 text-rose-400/80 hover:bg-rose-500/20 hover:text-rose-300',
+                            ? 'bg-slate-900/60 text-slate-500 cursor-not-allowed'
+                            : 'bg-rose-500/20 text-rose-200 hover:bg-rose-500/30 border border-rose-400/30',
                       ].join(' ')}
                     >
                       <span>{isRecording ? '⏹' : '🔴'}</span>
@@ -591,17 +671,18 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                       }
                       disabled={(!isBusy && steps.length === 0) || isRecording}
                       className={[
-                        'ctrl-btn flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all',
+                        'ctrl-btn flex items-center gap-1 rounded-lg font-semibold',
+                        isMinimal ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1.5 text-xs',
                         isPlaying
-                          ? 'bg-amber-500/25 text-amber-300 hover:bg-amber-500/35'
+                          ? 'bg-amber-500/30 text-amber-100 hover:bg-amber-500/40 border border-amber-400/45'
                           : isPaused
-                            ? 'bg-emerald-500/25 text-emerald-300 hover:bg-emerald-500/35'
+                            ? 'bg-emerald-500/30 text-emerald-100 hover:bg-emerald-500/40 border border-emerald-400/45'
                             : steps.length === 0 || isRecording
-                              ? 'bg-white/5 text-white/20 cursor-not-allowed'
-                              : 'bg-emerald-500/10 text-emerald-400/80 hover:bg-emerald-500/20 hover:text-emerald-300',
+                              ? 'bg-slate-900/60 text-slate-500 cursor-not-allowed'
+                              : 'bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 border border-emerald-400/30',
                       ].join(' ')}
                     >
-                      <span>{isPlaying ? '⏸' : '▶️'}</span>
+                      <span>{isPlaying ? '⏸' : '▶'}</span>
                       <span>
                         {isPlaying
                           ? 'Tạm dừng'
@@ -615,7 +696,10 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                       <button
                         type="button"
                         onClick={onStopPlayback}
-                        className="ctrl-btn flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-500/25 text-rose-200 hover:bg-rose-500/40 border border-rose-400/30"
+                        className={[
+                          'ctrl-btn flex items-center gap-1 rounded-lg font-semibold bg-rose-500/30 text-rose-100 hover:bg-rose-500/45 border border-rose-400/45',
+                          isMinimal ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1.5 text-xs',
+                        ].join(' ')}
                         title="Ngắt khẩn cấp ngay lập tức"
                       >
                         <span>⏹</span>
@@ -630,10 +714,10 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                       onClick={() => onSave(toExportSteps(steps))}
                       disabled={steps.length === 0}
                       className={[
-                        'ctrl-btn px-2 py-1.5 rounded-lg text-xs transition-all',
+                        'ctrl-btn px-2 py-1 rounded-lg text-xs',
                         steps.length === 0
-                          ? 'bg-white/5 text-white/15 cursor-not-allowed'
-                          : 'bg-white/5 text-white/50 hover:bg-sky-500/15 hover:text-sky-300',
+                          ? 'bg-slate-900/60 text-slate-500 cursor-not-allowed'
+                          : 'bg-slate-800/85 text-slate-200 hover:bg-sky-500/25 hover:text-sky-100 border border-slate-600/35',
                       ].join(' ')}
                       title="Lưu macro"
                     >
@@ -645,10 +729,10 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                       onClick={onLoad}
                       disabled={isEditLocked}
                       className={[
-                        'ctrl-btn px-2 py-1.5 rounded-lg text-xs transition-all',
+                        'ctrl-btn px-2 py-1 rounded-lg text-xs',
                         isEditLocked
-                          ? 'bg-white/5 text-white/15 cursor-not-allowed'
-                          : 'bg-white/5 text-white/50 hover:bg-violet-500/15 hover:text-violet-300',
+                          ? 'bg-slate-900/60 text-slate-500 cursor-not-allowed'
+                          : 'bg-slate-800/85 text-slate-200 hover:bg-violet-500/25 hover:text-violet-100 border border-slate-600/35',
                       ].join(' ')}
                       title="Tải macro"
                     >
@@ -660,10 +744,10 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                       onClick={onClearAll}
                       disabled={steps.length === 0 || isEditLocked}
                       className={[
-                        'ctrl-btn px-2 py-1.5 rounded-lg text-xs transition-all',
+                        'ctrl-btn px-2 py-1 rounded-lg text-xs',
                         steps.length === 0 || isEditLocked
-                          ? 'bg-white/5 text-white/15 cursor-not-allowed'
-                          : 'bg-white/5 text-white/50 hover:bg-rose-500/15 hover:text-rose-300',
+                          ? 'bg-slate-900/60 text-slate-500 cursor-not-allowed'
+                          : 'bg-slate-800/85 text-slate-200 hover:bg-rose-500/25 hover:text-rose-100 border border-slate-600/35',
                       ].join(' ')}
                       title="Xóa tất cả bước"
                     >
@@ -672,10 +756,17 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                   </div>
 
                   {/* ═══════ DRAGGABLE COMMAND PALETTE ═══════ */}
-                  <div className="px-3 py-1.5 border-b border-white/5 flex items-center gap-1 flex-wrap bg-white/[0.015] flex-shrink-0">
-                    <span className="text-[10px] text-white/35 mr-1">
-                      Kéo/Bấm chèn:
-                    </span>
+                  <div
+                    className={[
+                      'border-b border-slate-700/45 flex items-center gap-1 flex-wrap bg-[#101322]/75 flex-shrink-0',
+                      isMinimal ? 'px-2 py-1' : 'px-3 py-1.5',
+                    ].join(' ')}
+                  >
+                    {!isMinimal && (
+                      <span className="text-[10px] text-slate-300 mr-1">
+                        Kéo/Bấm chèn:
+                      </span>
+                    )}
                     {PALETTE_BLOCKS.map((block) => {
                       const pasteDisabled =
                         block.action === 'paste_next_code' &&
@@ -700,15 +791,16 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                             });
                           }}
                           className={[
-                            'px-2 py-0.5 rounded-md text-[10px] font-medium border transition-colors flex items-center gap-1',
+                            'palette-chip rounded-md font-medium border flex items-center gap-1',
+                            isMinimal ? 'px-1.5 py-0.5 text-[9.5px]' : 'px-2 py-0.5 text-[10px]',
                             blockDisabled
-                              ? 'bg-white/[0.02] text-white/20 border-white/5 cursor-not-allowed'
-                              : 'bg-indigo-500/10 text-indigo-200 border-indigo-400/25 hover:bg-indigo-500/25 cursor-grab active:cursor-grabbing',
+                              ? 'bg-slate-900/60 text-slate-500 border-slate-700/35 cursor-not-allowed'
+                              : 'bg-[#19203a] text-indigo-100 border-indigo-400/40 hover:bg-[#242e54] cursor-grab active:cursor-grabbing',
                           ].join(' ')}
                           title={
                             pasteDisabled
                               ? 'Chuyển sang chế độ Dán mã để dùng khối này'
-                              : `Bấm để thêm cuối bảng hoặc kéo thả vào vị trí bất kỳ`
+                              : 'Bấm để thêm cuối bảng hoặc kéo thả vào vị trí bất kỳ'
                           }
                         >
                           <span>{block.badge}</span>
@@ -720,7 +812,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
 
                   {/* ═══════ WARNINGS / ERRORS ═══════ */}
                   {showAdminBanner && (
-                    <div className="mx-3 mt-2 px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/35 text-amber-100 text-[11px] flex items-center justify-between gap-2 flex-shrink-0">
+                    <div className="mx-3 mt-2 px-2.5 py-1.5 rounded-lg bg-amber-500/20 border border-amber-400/45 text-amber-100 text-[11px] flex items-center justify-between gap-2 flex-shrink-0">
                       <span className="leading-snug">
                         ⚠ Chưa chạy quyền Administrator — app .exe quyền Admin (vd J&amp;T JMS PC) có thể chặn dán/click.
                       </span>
@@ -728,14 +820,14 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                         <button
                           type="button"
                           onClick={onRelaunchAsAdmin}
-                          className="px-2 py-0.5 rounded bg-amber-400/25 hover:bg-amber-400/40 text-amber-100 font-semibold text-[10px] border border-amber-300/40"
+                          className="ctrl-btn px-2 py-0.5 rounded bg-amber-400/30 hover:bg-amber-400/45 text-amber-50 font-semibold text-[10px] border border-amber-300/50"
                         >
                           Chạy Admin
                         </button>
                         <button
                           type="button"
                           onClick={() => setAdminWarningDismissed(true)}
-                          className="text-amber-200/60 hover:text-white text-xs px-1"
+                          className="text-amber-200 hover:text-white text-xs px-1"
                           aria-label="Ẩn cảnh báo Admin"
                         >
                           ✕
@@ -745,20 +837,20 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                   )}
 
                   {conflicts.length > 0 && (
-                    <div className="mx-3 mt-2 px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/35 text-amber-200 text-[10px] flex-shrink-0">
+                    <div className="mx-3 mt-2 px-2.5 py-1.5 rounded-lg bg-amber-500/20 border border-amber-400/45 text-amber-100 text-[10px] flex-shrink-0">
                       ⚠ {conflicts[0].reason}. Khi đang chạy, app tự tạm tắt lắng nghe hotkey Phát ({hotkeys.playPause}) để chống lặp vô hạn.
                     </div>
                   )}
 
                   {errorMessage && (
-                    <div className="mx-3 mt-2 px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-200 text-[11px] flex items-center justify-between gap-2 flex-shrink-0">
+                    <div className="mx-3 mt-2 px-2.5 py-1.5 rounded-lg bg-rose-500/20 border border-rose-400/45 text-rose-100 text-[11px] flex items-center justify-between gap-2 flex-shrink-0">
                       <span className="truncate" title={errorMessage}>
                         {errorMessage}
                       </span>
                       <button
                         type="button"
                         onClick={onDismissError}
-                        className="text-rose-300 hover:text-white text-xs flex-shrink-0"
+                        className="text-rose-200 hover:text-white text-xs flex-shrink-0"
                         aria-label="Đóng thông báo lỗi"
                       >
                         ✕
@@ -767,7 +859,12 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                   )}
 
                   {/* ═══════ TABLE HEADER ═══════ */}
-                  <div className="grid grid-cols-[38px_86px_1fr_58px_62px] gap-1 px-3 py-1.5 text-[10px] text-white/30 font-semibold uppercase tracking-wider border-b border-white/5 flex-shrink-0">
+                  <div
+                    className={[
+                      `grid ${gridColsClass} gap-1 text-[10px] text-slate-400 font-semibold uppercase tracking-wider border-b border-slate-700/45 flex-shrink-0`,
+                      isMinimal ? 'px-2 py-1' : 'px-3 py-1.5',
+                    ].join(' ')}
+                  >
                     <span className="text-center">#</span>
                     <span className="text-center">Loại</span>
                     <span className="text-center">Tọa độ / Phím</span>
@@ -778,18 +875,18 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                   {/* ═══════ STEP ROWS ═══════ */}
                   <div
                     ref={stepListRef}
-                    className="step-list flex-1 overflow-y-auto min-h-[120px] relative"
+                    className="step-list flex-1 overflow-y-auto min-h-[100px] relative"
                   >
                     {steps.length === 0 ? (
                       <div
                         className={[
-                          'flex flex-col items-center justify-center py-10 text-white/25 transition-colors',
-                          dropIndex !== null ? 'bg-indigo-500/10 text-indigo-200' : '',
+                          'flex flex-col items-center justify-center py-8 text-slate-300 transition-colors',
+                          dropIndex !== null ? 'bg-indigo-500/15 text-indigo-100' : '',
                         ].join(' ')}
                       >
-                        <span className="text-3xl mb-2">🎯</span>
+                        <span className="text-2xl mb-1.5">🎯</span>
                         <span className="text-xs">Chưa có bước nào</span>
-                        <span className="text-[10px] mt-1 text-white/20">
+                        <span className="text-[10px] mt-1 text-slate-400">
                           Nhấn 🔴 Ghi hoặc kéo khối lệnh phía trên thả vào đây
                         </span>
                       </div>
@@ -826,11 +923,12 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                                   rowRefs.current[index] = el;
                                 }}
                                 className={[
-                                  'grid grid-cols-[38px_86px_1fr_58px_62px] gap-1 items-center px-3 py-1 border-b border-white/[0.03] group hover:bg-white/[0.03] transition-colors',
+                                  `step-row grid ${gridColsClass} gap-1 items-center border-b border-slate-800/60 group`,
+                                  isMinimal ? 'px-2 py-0.5' : 'px-3 py-1',
                                   isActiveStep
-                                    ? 'bg-emerald-500/10 border-l-2 border-l-emerald-400/60'
+                                    ? 'bg-emerald-500/15 border-l-2 border-l-emerald-400'
                                     : '',
-                                  dragRowIndex === index ? 'opacity-40 bg-indigo-500/10' : '',
+                                  dragRowIndex === index ? 'step-row--dragging' : '',
                                 ]
                                   .filter(Boolean)
                                   .join(' ')}
@@ -853,16 +951,16 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                                       });
                                     }}
                                     className={[
-                                      'text-[11px] leading-none px-0.5 text-white/30 hover:text-white/80',
+                                      'drag-handle text-[11px] leading-none px-0.5 text-slate-400',
                                       isEditLocked
-                                        ? 'cursor-not-allowed opacity-30'
+                                        ? 'cursor-not-allowed opacity-35'
                                         : 'cursor-grab active:cursor-grabbing',
                                     ].join(' ')}
                                     title="Kéo để đổi thứ tự bước"
                                   >
                                     ⋮⋮
                                   </button>
-                                  <span className="text-[11px] text-white/45 font-mono">
+                                  <span className="text-[11px] text-slate-300 font-mono">
                                     {index + 1}
                                   </span>
                                 </div>
@@ -886,7 +984,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                                           : step.afterPasteKey,
                                     });
                                   }}
-                                  className="step-input text-[10px] px-1 cursor-pointer bg-[#141422]"
+                                  className="step-input text-[10px] px-1 cursor-pointer"
                                 >
                                   {ACTION_OPTIONS.map((opt) => (
                                     <option
@@ -902,32 +1000,26 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                                   ))}
                                 </select>
 
-                                {/* Coordinates / Paste / Key Config */}
+                                {/* Coordinates (Wheel-enabled!) / Paste / Key Config */}
                                 {isClickAction ? (
                                   <div className="grid grid-cols-2 gap-1">
-                                    <input
-                                      type="number"
-                                      value={Number.isFinite(step.x) ? step.x : 0}
+                                    <NumberWheelInput
+                                      value={step.x}
                                       disabled={isEditLocked}
-                                      onChange={(event) =>
-                                        onUpdateStep(step.id, {
-                                          x: Number(event.target.value),
-                                        })
-                                      }
-                                      className="step-input"
-                                      aria-label="X"
+                                      wheelStep={1}
+                                      shiftStep={10}
+                                      altStep={5}
+                                      ariaLabel="X"
+                                      onChange={(x) => onUpdateStep(step.id, { x })}
                                     />
-                                    <input
-                                      type="number"
-                                      value={Number.isFinite(step.y) ? step.y : 0}
+                                    <NumberWheelInput
+                                      value={step.y}
                                       disabled={isEditLocked}
-                                      onChange={(event) =>
-                                        onUpdateStep(step.id, {
-                                          y: Number(event.target.value),
-                                        })
-                                      }
-                                      className="step-input"
-                                      aria-label="Y"
+                                      wheelStep={1}
+                                      shiftStep={10}
+                                      altStep={5}
+                                      ariaLabel="Y"
+                                      onChange={(y) => onUpdateStep(step.id, { y })}
                                     />
                                   </div>
                                 ) : step.action === 'key_press' ? (
@@ -935,6 +1027,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                                     <KeyComboChip
                                       value={step.keyCombo || 'Enter'}
                                       disabled={isEditLocked}
+                                      compact={isMinimal}
                                       warning={keyConflict}
                                       onCapturingChange={onCapturingKeyChange}
                                       onChange={(keyCombo) =>
@@ -953,19 +1046,21 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                                             .value as PasteMode,
                                         })
                                       }
-                                      className="step-input text-[10px] px-1 cursor-pointer bg-[#141422] flex-1 min-w-0"
+                                      className="step-input text-[10px] px-1 cursor-pointer flex-1 min-w-0"
                                       title="Chế độ dán mã"
                                     >
                                       <option value="ctrl_v_safe">
-                                        Ctrl+V an toàn
+                                        {isMinimal ? 'Ctrl+V' : 'Ctrl+V an toàn'}
                                       </option>
                                       <option value="type_text">
-                                        Gõ trực tiếp
+                                        {isMinimal ? 'Gõ text' : 'Gõ trực tiếp'}
                                       </option>
                                     </select>
-                                    <span className="text-[9px] text-white/40 flex-shrink-0">
-                                      Sau:
-                                    </span>
+                                    {!isMinimal && (
+                                      <span className="text-[9px] text-slate-300 flex-shrink-0">
+                                        Sau:
+                                      </span>
+                                    )}
                                     <KeyComboChip
                                       value={step.afterPasteKey ?? 'Enter'}
                                       disabled={isEditLocked}
@@ -980,27 +1075,23 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                                     />
                                   </div>
                                 ) : (
-                                  <span className="text-center text-[10px] text-amber-300/75 font-mono">
+                                  <span className="text-center text-[10px] text-amber-200 font-mono">
                                     Chờ tiếp tục
                                   </span>
                                 )}
 
-                                {/* Delay */}
-                                <input
-                                  type="number"
-                                  value={
-                                    Number.isFinite(step.delay) ? step.delay : 10
-                                  }
+                                {/* Delay (Wheel-enabled!) */}
+                                <NumberWheelInput
+                                  value={step.delay}
                                   disabled={isEditLocked}
                                   min={10}
-                                  step={100}
-                                  onChange={(event) =>
-                                    onUpdateStep(step.id, {
-                                      delay: Number(event.target.value),
-                                    })
+                                  wheelStep={50}
+                                  shiftStep={250}
+                                  altStep={10}
+                                  ariaLabel="Delay"
+                                  onChange={(delay) =>
+                                    onUpdateStep(step.id, { delay })
                                   }
-                                  className="step-input"
-                                  aria-label="Delay"
                                 />
 
                                 {/* Row Actions: Duplicate, Quick Insert, Delete */}
@@ -1009,7 +1100,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                                     type="button"
                                     onClick={() => onDuplicateStep(step.id)}
                                     disabled={isEditLocked}
-                                    className="w-5 h-5 flex items-center justify-center rounded text-[10px] text-white/35 hover:bg-indigo-500/20 hover:text-indigo-200 disabled:opacity-25 disabled:cursor-not-allowed"
+                                    className="ctrl-btn w-5 h-5 flex items-center justify-center rounded text-[10px] text-slate-300 hover:bg-indigo-500/25 hover:text-indigo-100 disabled:opacity-30 disabled:cursor-not-allowed"
                                     title="Nhân bản dòng này"
                                   >
                                     ⧉
@@ -1020,7 +1111,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                                       onInsertStep(step.action, index + 1)
                                     }
                                     disabled={isEditLocked}
-                                    className="w-5 h-5 flex items-center justify-center rounded text-[10px] text-white/35 hover:bg-emerald-500/20 hover:text-emerald-200 disabled:opacity-25 disabled:cursor-not-allowed"
+                                    className="ctrl-btn w-5 h-5 flex items-center justify-center rounded text-[10px] text-slate-300 hover:bg-emerald-500/25 hover:text-emerald-100 disabled:opacity-30 disabled:cursor-not-allowed"
                                     title="Chèn nhanh bước mới ngay dưới"
                                   >
                                     +
@@ -1029,7 +1120,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                                     type="button"
                                     onClick={() => onRemoveStep(step.id)}
                                     disabled={isEditLocked}
-                                    className="w-5 h-5 flex items-center justify-center rounded text-[10px] text-white/35 hover:bg-rose-500/20 hover:text-rose-400 disabled:opacity-25 disabled:cursor-not-allowed"
+                                    className="ctrl-btn w-5 h-5 flex items-center justify-center rounded text-[10px] text-slate-300 hover:bg-rose-500/25 hover:text-rose-200 disabled:opacity-30 disabled:cursor-not-allowed"
                                     title="Xóa bước"
                                   >
                                     ✕
@@ -1048,18 +1139,18 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
 
                   {/* ═══════ PLAYBACK PROGRESS ═══════ */}
                   {isBusy && playbackInfo && (
-                    <div className="px-3 py-2 border-t border-white/5 flex-shrink-0">
+                    <div className="px-3 py-2 border-t border-slate-700/45 flex-shrink-0">
                       <div className="flex items-center justify-between mb-1">
-                        <span className="text-amber-300 text-[10px] font-medium">
+                        <span className="text-amber-200 text-[10px] font-medium">
                           {isPaused
                             ? 'Đang tạm dừng (có thể chỉnh sửa bước/delay/mã rồi Tiếp tục)...'
                             : 'Đang phát...'}
                         </span>
-                        <span className="text-amber-300/60 text-[10px] font-mono">
+                        <span className="text-amber-200 text-[10px] font-mono">
                           {playbackInfo.current} / {playbackInfo.total}
                         </span>
                       </div>
-                      <div className="w-full h-1 bg-white/5 rounded-full overflow-hidden">
+                      <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
                         <div
                           className="h-full bg-gradient-to-r from-amber-400 to-orange-400 rounded-full transition-all duration-200"
                           style={{ width: `${progressPercent}%` }}
@@ -1069,15 +1160,19 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                   )}
 
                   {/* ═══════ FOOTER ═══════ */}
-                  <div className="px-3 py-2 border-t border-white/5 flex items-center justify-between gap-2 flex-shrink-0">
-                    <span className="text-[10px] text-white/35 font-mono truncate">
+                  <div
+                    className={[
+                      'border-t border-slate-700/45 flex items-center justify-between gap-2 flex-shrink-0',
+                      isMinimal ? 'px-2 py-1' : 'px-3 py-2',
+                    ].join(' ')}
+                  >
+                    <span className="text-[10px] text-slate-300 font-mono truncate">
                       {activeHistoryId
                         ? `🕘 ${history.find((h) => h.id === activeHistoryId)?.name ?? 'Lịch sử'} · ${steps.length} bước`
                         : `${steps.length} bước`}
                     </span>
-                    <span className="text-[10px] text-white/25 flex-shrink-0">
-                      Phát: {hotkeys.playPause || '—'} · Ngắt khẩn cấp:{' '}
-                      {hotkeys.emergencyStop || '—'}
+                    <span className="text-[10px] text-slate-400 flex-shrink-0">
+                      Phát: {hotkeys.playPause || '—'} · Ngắt: {hotkeys.emergencyStop || '—'}
                     </span>
                   </div>
                 </>
@@ -1089,7 +1184,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
         {/* Floating drag ghost for palette or row drag */}
         {(dragPaletteBlock && dragMovedRef.current) || dragRowIndex !== null ? (
           <div
-            className="fixed z-[100050] pointer-events-none px-2.5 py-1 rounded-lg bg-indigo-600/90 text-white text-[11px] font-semibold shadow-xl border border-indigo-300/50"
+            className="fixed z-[100050] pointer-events-none px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold shadow-2xl border border-indigo-300/70 -rotate-1 scale-105"
             style={{
               left: `${dragCursor.x + 12}px`,
               top: `${dragCursor.y + 12}px`,

@@ -48,6 +48,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     toggleRecord: 'F7',
     toggleMode: 'F6',
     pasteNext: 'F10',
+    toggleGhost: 'Ctrl+Shift+G',
   },
 };
 
@@ -63,6 +64,8 @@ export const DEFAULT_LAYOUT: LayoutConfig = {
   codeListPos: { x: 552, y: 76 },
   codeListOpen: false,
   snapEnabled: true,
+  uiSize: 'standard',
+  ghostMode: false,
 };
 
 const WEB_SETTINGS_KEY = 'jms-web-preview-settings';
@@ -238,6 +241,8 @@ function normalizeLayoutConfig(raw?: Partial<LayoutConfig>): LayoutConfig {
     toolbarOrder: order,
     hiddenButtons: hidden,
     snapEnabled: raw?.snapEnabled ?? true,
+    uiSize: raw?.uiSize === 'minimal' ? 'minimal' : 'standard',
+    ghostMode: Boolean(raw?.ghostMode),
   };
 }
 
@@ -335,7 +340,15 @@ export async function loadAppSettings(): Promise<AppSettings> {
       return DEFAULT_SETTINGS;
     }
   }
-  return invoke<AppSettings>('load_app_settings');
+  const loaded = await invoke<Partial<AppSettings>>('load_app_settings');
+  return {
+    ...DEFAULT_SETTINGS,
+    ...loaded,
+    hotkeys: {
+      ...DEFAULT_SETTINGS.hotkeys,
+      ...(loaded.hotkeys ?? {}),
+    },
+  };
 }
 
 export async function saveAppSettings(settings: AppSettings): Promise<void> {

@@ -14,6 +14,8 @@ export type PlaybackStatus = 'idle' | 'running' | 'paused';
 
 export type FabOrientation = 'horizontal' | 'vertical';
 
+export type UiSizeMode = 'standard' | 'minimal';
+
 export type ToolbarButtonId = 'mode' | 'play' | 'record' | 'list' | 'reset';
 
 export interface MacroStepPayload {
@@ -78,6 +80,7 @@ export interface HotkeyBindings {
   toggleRecord: string;
   toggleMode: string;
   pasteNext: string;
+  toggleGhost: string;
 }
 
 export interface AppSettings {
@@ -102,6 +105,8 @@ export interface LayoutConfig {
   codeListPos: Point2D;
   codeListOpen: boolean;
   snapEnabled: boolean;
+  uiSize: UiSizeMode;
+  ghostMode: boolean;
 }
 
 export interface CodeQueueState {

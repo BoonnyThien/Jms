@@ -1,6 +1,6 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useFloatingSnap } from '../hooks/useFloatingSnap';
-import type { Point2D, SnapGuideLines } from '../types/macro';
+import type { Point2D, SnapGuideLines, UiSizeMode } from '../types/macro';
 import {
   formatCodeTextareaInput,
   isValidTwelveDigitCode,
@@ -11,6 +11,8 @@ interface FloatingCodeListProps {
   pos: Point2D;
   peerRefs?: React.RefObject<HTMLDivElement | null>[];
   snapEnabled: boolean;
+  uiSize: UiSizeMode;
+  ghostMode: boolean;
   list1: string[];
   list2: string[];
   initialBatch: string[];
@@ -36,6 +38,8 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
       pos: initialPos,
       peerRefs = [],
       snapEnabled,
+      uiSize,
+      ghostMode,
       list1,
       list2,
       initialBatch,
@@ -59,7 +63,7 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
     const localRef = useRef<HTMLDivElement>(null);
     useImperativeHandle(forwardedRef, () => localRef.current as HTMLDivElement);
 
-    const { pos, startDrag } = useFloatingSnap({
+    const { pos, isDragging, startDrag } = useFloatingSnap({
       initialPos,
       selfRef: localRef,
       peerRefs,
@@ -74,6 +78,8 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
     const [selectedList2Index, setSelectedList2Index] = useState<number | null>(
       null,
     );
+
+    const isMinimal = uiSize === 'minimal';
 
     // Sync textarea when backend playback or recovery actions update List 1
     useEffect(() => {
@@ -116,12 +122,19 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
       <div
         ref={localRef}
         id="floating-code-list"
-        className="glass-card fixed z-[100000] rounded-2xl select-none flex flex-col border border-indigo-400/20"
+        className={[
+          'glass-card fixed z-[100000] rounded-2xl select-none flex flex-col border border-indigo-400/25',
+          isMinimal ? 'ui-minimal' : '',
+          isDragging ? 'glass-card--dragging' : '',
+          ghostMode ? 'glass-card--ghost' : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
         style={{
           left: `${pos.x}px`,
           top: `${pos.y}px`,
-          width: '348px',
-          maxHeight: '500px',
+          width: isMinimal ? '268px' : '348px',
+          maxHeight: isMinimal ? '385px' : '500px',
         }}
         onMouseDown={(event) => event.stopPropagation()}
         onClick={(event) => event.stopPropagation()}
@@ -129,26 +142,41 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
         {/* Header */}
         <div
           onMouseDown={(event) => {
+            if (ghostMode) return;
             if ((event.target as HTMLElement).closest('button')) return;
             startDrag(event);
           }}
-          className="flex items-center justify-between px-3.5 py-2 cursor-grab active:cursor-grabbing border-b border-white/5"
+          className={[
+            'flex items-center justify-between border-b border-slate-700/40',
+            isMinimal ? 'px-2.5 py-1.5' : 'px-3.5 py-2',
+            ghostMode ? 'cursor-default' : 'cursor-grab active:cursor-grabbing',
+          ].join(' ')}
         >
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
             <span className="text-indigo-300 text-xs">📋</span>
-            <span className="text-white/90 text-xs font-bold tracking-wide">
+            <span
+              className={[
+                'text-slate-100 font-bold tracking-wide truncate',
+                isMinimal ? 'text-[11px]' : 'text-xs',
+              ].join(' ')}
+            >
               List Mã 12 Số
             </span>
             {totalBatchCount > 0 && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-white/50 font-mono">
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono flex-shrink-0">
                 Lô: {totalBatchCount}
+              </span>
+            )}
+            {ghostMode && (
+              <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-sky-500/25 text-sky-200 border border-sky-400/40 flex-shrink-0">
+                👻 Xuyên
               </span>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="w-5 h-5 flex items-center justify-center rounded hover:bg-white/10 text-white/40 hover:text-white text-xs"
+            className="ctrl-btn w-5 h-5 flex items-center justify-center rounded hover:bg-slate-700/70 text-slate-400 hover:text-white text-xs"
             aria-label="Đóng List mã"
           >
             ✕
@@ -156,15 +184,21 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
         </div>
 
         {/* Tabs List 1 / List 2 */}
-        <div className="grid grid-cols-2 gap-1 px-3 pt-2 pb-1.5 border-b border-white/5">
+        <div
+          className={[
+            'grid grid-cols-2 gap-1 border-b border-slate-700/40',
+            isMinimal ? 'px-2 pt-1.5 pb-1' : 'px-3 pt-2 pb-1.5',
+          ].join(' ')}
+        >
           <button
             type="button"
             onClick={() => setActiveTab('list1')}
             className={[
-              'py-1 rounded-lg text-[11px] font-semibold transition-all',
+              'ctrl-btn rounded-lg font-semibold',
+              isMinimal ? 'py-0.5 text-[10px]' : 'py-1 text-[11px]',
               activeTab === 'list1'
-                ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/30'
-                : 'bg-white/5 text-white/50 hover:text-white/80',
+                ? 'bg-indigo-500/30 text-indigo-100 border border-indigo-400/45'
+                : 'bg-slate-800/75 text-slate-300 hover:text-white',
             ].join(' ')}
           >
             List 1 · Chờ ({list1.length})
@@ -173,10 +207,11 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
             type="button"
             onClick={() => setActiveTab('list2')}
             className={[
-              'py-1 rounded-lg text-[11px] font-semibold transition-all',
+              'ctrl-btn rounded-lg font-semibold',
+              isMinimal ? 'py-0.5 text-[10px]' : 'py-1 text-[11px]',
               activeTab === 'list2'
-                ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/30'
-                : 'bg-white/5 text-white/50 hover:text-white/80',
+                ? 'bg-emerald-500/25 text-emerald-100 border border-emerald-400/45'
+                : 'bg-slate-800/75 text-slate-300 hover:text-white',
             ].join(' ')}
           >
             List 2 · Đã chạy ({list2.length})
@@ -184,12 +219,12 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
         </div>
 
         {activeTab === 'list1' ? (
-          <div className="p-3 flex flex-col gap-2">
-            <div className="flex items-center justify-between text-[10px] text-white/45">
+          <div className={isMinimal ? 'p-2 flex flex-col gap-1.5' : 'p-3 flex flex-col gap-2'}>
+            <div className="flex items-center justify-between text-[10px] text-slate-300">
               <span>Đủ 12 số tự xuống dòng</span>
               {invalidCount > 0 && (
-                <span className="text-amber-300">
-                  {invalidCount} dòng chưa đủ 12 số
+                <span className="text-amber-300 font-medium">
+                  {invalidCount} dòng chưa đủ
                 </span>
               )}
             </div>
@@ -199,9 +234,9 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
               disabled={disabled}
               onChange={handleTextareaChange}
               placeholder={'123456789012\n987654321098'}
-              rows={7}
+              rows={isMinimal ? 4 : 7}
               spellCheck={false}
-              className="w-full rounded-lg bg-white/[0.04] border border-white/10 focus:border-indigo-400/60 outline-none p-2 text-xs font-mono text-white/90 tracking-wider resize-none step-list disabled:opacity-50"
+              className="w-full rounded-lg bg-[#141727] border border-slate-600/40 focus:border-indigo-400 outline-none p-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 tracking-wider resize-none step-list disabled:opacity-50"
             />
 
             <div className="flex items-center gap-1.5">
@@ -209,7 +244,10 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
                 type="button"
                 onClick={onManualPasteNext}
                 disabled={disabled || (list1.length === 0 && list2.length === 0)}
-                className="flex-1 ctrl-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 disabled:opacity-30 disabled:cursor-not-allowed"
+                className={[
+                  'flex-1 ctrl-btn px-2 rounded-lg font-semibold bg-indigo-500/25 text-indigo-100 border border-indigo-400/35 hover:bg-indigo-500/35 disabled:opacity-35 disabled:cursor-not-allowed',
+                  isMinimal ? 'py-1 text-[10px]' : 'py-1.5 text-[11px]',
+                ].join(' ')}
                 title="Copy mã đầu List 1, dán theo chế độ an toàn và đẩy sang List 2"
               >
                 📋 Copy & Dán mã kế
@@ -221,7 +259,10 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
                   onClearList1();
                 }}
                 disabled={disabled || list1.length === 0}
-                className="ctrl-btn py-1.5 px-2.5 rounded-lg text-[11px] bg-white/5 text-white/50 hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-30 disabled:cursor-not-allowed"
+                className={[
+                  'ctrl-btn px-2.5 rounded-lg bg-slate-800/80 text-slate-300 hover:bg-rose-500/25 hover:text-rose-200 disabled:opacity-35 disabled:cursor-not-allowed',
+                  isMinimal ? 'py-1 text-[10px]' : 'py-1.5 text-[11px]',
+                ].join(' ')}
                 title="Xóa toàn bộ List 1"
               >
                 Xóa
@@ -229,19 +270,24 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
             </div>
           </div>
         ) : (
-          <div className="p-3 flex flex-col gap-2">
-            <div className="flex items-center justify-between text-[10px] text-white/45">
+          <div className={isMinimal ? 'p-2 flex flex-col gap-1.5' : 'p-3 flex flex-col gap-2'}>
+            <div className="flex items-center justify-between text-[10px] text-slate-300">
               <span>Bấm chọn 1 mã để đặt lại từ mốc lỗi</span>
               {selectedList2Index !== null && (
-                <span className="text-amber-300 font-mono">
-                  Chọn #{selectedList2Index + 1}/{list2.length}
+                <span className="text-amber-300 font-mono font-semibold">
+                  #{selectedList2Index + 1}/{list2.length}
                 </span>
               )}
             </div>
 
-            <div className="step-list h-[160px] overflow-y-auto rounded-lg bg-white/[0.03] border border-white/5 p-1.5 space-y-1">
+            <div
+              className={[
+                'step-list overflow-y-auto rounded-lg bg-[#111423] border border-slate-700/45 p-1.5 space-y-1',
+                isMinimal ? 'h-[112px]' : 'h-[160px]',
+              ].join(' ')}
+            >
               {list2.length === 0 ? (
-                <div className="h-full flex items-center justify-center text-[11px] text-white/25">
+                <div className="h-full flex items-center justify-center text-[11px] text-slate-400">
                   Chưa có mã nào đã chạy
                 </div>
               ) : (
@@ -256,14 +302,14 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
                         setSelectedList2Index(isSelected ? null : index)
                       }
                       className={[
-                        'w-full flex items-center justify-between px-2 py-1 rounded text-xs font-mono transition-colors',
+                        'step-row w-full flex items-center justify-between px-2 py-1 rounded text-xs font-mono',
                         isSelected
-                          ? 'bg-amber-500/25 text-amber-100 border border-amber-400/50'
-                          : 'bg-white/[0.03] text-emerald-300/90 hover:bg-white/[0.07] border border-transparent',
+                          ? 'bg-amber-500/25 text-amber-100 border border-amber-400/60'
+                          : 'bg-[#171b2e] text-emerald-200 hover:bg-[#1e243d] border border-transparent',
                         disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
                       ].join(' ')}
                     >
-                      <span className="text-[10px] text-white/40">
+                      <span className="text-[10px] text-slate-400">
                         #{index + 1}
                       </span>
                       <span>{code}</span>
@@ -279,7 +325,10 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
                 type="button"
                 onClick={onStepBackOne}
                 disabled={disabled || list2.length === 0}
-                className="ctrl-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-amber-500/20 text-amber-200 hover:bg-amber-500/30 disabled:opacity-30 disabled:cursor-not-allowed"
+                className={[
+                  'ctrl-btn px-2 rounded-lg font-semibold bg-amber-500/25 text-amber-100 border border-amber-400/35 hover:bg-amber-500/35 disabled:opacity-35 disabled:cursor-not-allowed',
+                  isMinimal ? 'py-1 text-[10px]' : 'py-1.5 text-[11px]',
+                ].join(' ')}
                 title="Đưa mã vừa chạy cuối cùng ở List 2 quay lại đầu List 1"
               >
                 ↩ Lùi 1 mã
@@ -293,7 +342,10 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
                   }
                 }}
                 disabled={disabled || selectedList2Index === null}
-                className="ctrl-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-sky-500/20 text-sky-200 hover:bg-sky-500/30 disabled:opacity-30 disabled:cursor-not-allowed"
+                className={[
+                  'ctrl-btn px-2 rounded-lg font-semibold bg-sky-500/25 text-sky-100 border border-sky-400/35 hover:bg-sky-500/35 disabled:opacity-35 disabled:cursor-not-allowed',
+                  isMinimal ? 'py-1 text-[10px]' : 'py-1.5 text-[11px]',
+                ].join(' ')}
                 title="Đẩy từ mã đã chọn về cuối List 2 quay lại đầu List 1, giữ nguyên các mã xong trước đó"
               >
                 ⟲ Từ mã chọn
@@ -312,7 +364,10 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
                   list2.length === 0 &&
                   initialBatch.length === 0)
               }
-              className="w-full ctrl-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-30 disabled:cursor-not-allowed"
+              className={[
+                'w-full ctrl-btn px-2 rounded-lg font-semibold bg-emerald-500/25 text-emerald-100 border border-emerald-400/35 hover:bg-emerald-500/35 disabled:opacity-35 disabled:cursor-not-allowed',
+                isMinimal ? 'py-1 text-[10px]' : 'py-1.5 text-[11px]',
+              ].join(' ')}
               title="Khôi phục toàn bộ lô gốc về List 1 và xóa sạch List 2"
             >
               ⟳ Reset toàn bộ lô ({totalBatchCount})
@@ -321,8 +376,18 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
         )}
 
         {/* Footer options */}
-        <div className="px-3 py-2 border-t border-white/5 flex flex-col gap-1">
-          <label className="flex items-center gap-2 text-[11px] text-white/65 cursor-pointer">
+        <div
+          className={[
+            'border-t border-slate-700/40 flex flex-col gap-1',
+            isMinimal ? 'px-2 py-1.5' : 'px-3 py-2',
+          ].join(' ')}
+        >
+          <label
+            className={[
+              'flex items-center gap-2 text-slate-200 cursor-pointer',
+              isMinimal ? 'text-[10px]' : 'text-[11px]',
+            ].join(' ')}
+          >
             <input
               type="checkbox"
               checked={repeatAfterCycle}
@@ -333,7 +398,7 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
             <span>Tự lặp lại sau khi đẩy List 2 về List 1</span>
           </label>
           {lastCopiedCode && (
-            <div className="text-[10px] text-sky-300/80 font-mono truncate">
+            <div className="text-[10px] text-sky-300 font-mono truncate">
               Đã xử lý gần nhất: {lastCopiedCode}
             </div>
           )}

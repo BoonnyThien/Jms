@@ -297,7 +297,7 @@ export default function App() {
       }
 
       const targets = (
-        isRunning
+        isRunning || layout.ghostMode
           ? [fabRef.current]
           : [fabRef.current, panelRef.current, codeListRef.current]
       ).filter((el): el is HTMLDivElement => el !== null);
@@ -341,6 +341,7 @@ export default function App() {
     isRecording,
     isRunning,
     isPaused,
+    layout.ghostMode,
     layout.panelOpen,
     layout.codeListOpen,
     settings.runMode,
@@ -554,6 +555,20 @@ export default function App() {
     }
   }, []);
 
+  const handleToggleGhostMode = useCallback(() => {
+    updateLayout((prev) => ({
+      ...prev,
+      ghostMode: !prev.ghostMode,
+    }));
+  }, [updateLayout]);
+
+  const handleToggleUiSize = useCallback(() => {
+    updateLayout((prev) => ({
+      ...prev,
+      uiSize: prev.uiSize === 'minimal' ? 'standard' : 'minimal',
+    }));
+  }, [updateLayout]);
+
   // Keep latest handlers for global shortcuts
   const shortcutHandlersRef = useRef({
     playPause: () => {},
@@ -561,6 +576,7 @@ export default function App() {
     toggleRecord: () => {},
     toggleMode: () => {},
     pasteNext: () => {},
+    toggleGhost: () => {},
   });
 
   useEffect(() => {
@@ -573,6 +589,7 @@ export default function App() {
       toggleRecord: () => handleToggleRecord(),
       toggleMode: () => handleToggleMode(),
       pasteNext: () => void handleManualPasteNext(),
+      toggleGhost: () => handleToggleGhostMode(),
     };
   }, [
     handlePauseOrResume,
@@ -581,6 +598,7 @@ export default function App() {
     handleToggleRecord,
     handleToggleMode,
     handleManualPasteNext,
+    handleToggleGhostMode,
     isRecording,
     isBusy,
   ]);
@@ -624,6 +642,9 @@ export default function App() {
         } else if (matchesAccelerator(event, hotkeys.pasteNext)) {
           event.preventDefault();
           shortcutHandlersRef.current.pasteNext();
+        } else if (matchesAccelerator(event, hotkeys.toggleGhost)) {
+          event.preventDefault();
+          shortcutHandlersRef.current.toggleGhost();
         }
       };
 
@@ -645,6 +666,10 @@ export default function App() {
         [
           hotkeys.emergencyStop,
           () => shortcutHandlersRef.current.emergencyStop(),
+        ],
+        [
+          hotkeys.toggleGhost,
+          () => shortcutHandlersRef.current.toggleGhost(),
         ],
       ];
 
@@ -1021,6 +1046,8 @@ export default function App() {
         pos={layout.fabPos}
         peerRefs={[panelRef, codeListRef]}
         snapEnabled={layout.snapEnabled}
+        uiSize={layout.uiSize}
+        ghostMode={layout.ghostMode}
         compact={layout.fabCompact}
         orientation={layout.fabOrientation}
         toolbarOrder={layout.toolbarOrder}
@@ -1041,6 +1068,7 @@ export default function App() {
           playPause: settings.hotkeys.playPause,
           toggleMode: settings.hotkeys.toggleMode,
           emergencyStop: settings.hotkeys.emergencyStop,
+          toggleGhost: settings.hotkeys.toggleGhost,
         }}
         onPositionChange={(fabPos: Point2D) =>
           updateLayout((prev) => ({ ...prev, fabPos }))
@@ -1063,6 +1091,8 @@ export default function App() {
         onToggleSnap={(snapEnabled) =>
           updateLayout((prev) => ({ ...prev, snapEnabled }))
         }
+        onToggleUiSize={handleToggleUiSize}
+        onToggleGhostMode={handleToggleGhostMode}
         onToolbarOrderChange={(toolbarOrder) =>
           updateLayout((prev) => ({ ...prev, toolbarOrder }))
         }
@@ -1090,6 +1120,8 @@ export default function App() {
           pos={layout.codeListPos}
           peerRefs={[fabRef, panelRef]}
           snapEnabled={layout.snapEnabled}
+          uiSize={layout.uiSize}
+          ghostMode={layout.ghostMode}
           list1={codeQueue.list1}
           list2={codeQueue.list2}
           initialBatch={codeQueue.initialBatch}
@@ -1139,6 +1171,8 @@ export default function App() {
           pos={layout.panelPos}
           collapsed={layout.panelCollapsed}
           snapEnabled={layout.snapEnabled}
+          uiSize={layout.uiSize}
+          ghostMode={layout.ghostMode}
           peerRefs={[fabRef, codeListRef]}
           steps={steps}
           runMode={settings.runMode}
@@ -1170,6 +1204,8 @@ export default function App() {
           onToggleSnap={(snapEnabled) =>
             updateLayout((prev) => ({ ...prev, snapEnabled }))
           }
+          onToggleUiSize={handleToggleUiSize}
+          onToggleGhostMode={handleToggleGhostMode}
           onSnapGuidesChange={setSnapGuides}
           onStartRecording={() => void handleStartRecording()}
           onStopRecording={() => void handleStopRecording()}

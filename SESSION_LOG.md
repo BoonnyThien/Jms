@@ -114,3 +114,19 @@
   ```bash
   git checkout main && git reset --hard 57b2bb1
   ```
+
+---
+
+## Phiên #6 — Merge `main` & Phát hành Tag `v3.1.0` (`DONE`)
+* **Thời gian:** `2026-12-17 21:41 (+07:00)`
+* **Nhánh:** `feat/paste-state-layout-keys` $\rightarrow$ `main`
+* **Rollback To (Trước phiên):** `64b3b9c` (trên nhánh tính năng) / `57b2bb1` (trên `main`)
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * Nâng phiên bản lên `3.1.0` đồng bộ tại `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`.
+  * Hợp nhất `feat/paste-state-layout-keys` vào `main`, tạo tag phát hành `v3.1.0` và đẩy lên `origin` để `.github/workflows/release.yml` tự động build & phát hành bản Windows (`.exe`/`.msi`) và Linux (`.AppImage`/`.deb`).
+* **Kiểm tra:** `npm --prefix /home/boonnyboon/Project/Tauri/Jms run build` (`tsc --noEmit && vite build`) đạt `0` lỗi (`coordinate-auto-clicker@3.1.0`, `46 modules`).
+* **Lệnh khôi phục `main` về bản cũ trước merge (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard 57b2bb1
+  ```

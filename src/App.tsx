@@ -14,6 +14,7 @@ import {
   loadCodeQueueState,
   loadLayoutConfig,
   loadMacro,
+  loadMacroHistory,
   pasteNextFromQueue,
   pausePlayback,
   queueResetBatch,
@@ -26,6 +27,7 @@ import {
   saveCodeQueueState,
   saveLayoutConfig,
   saveMacro,
+  saveMacroHistory,
   setClickThrough,
   startRecording,
   stopPlayback,
@@ -39,6 +41,7 @@ import type {
   ElevationStatus,
   HotkeyBindings,
   LayoutConfig,
+  MacroHistoryItem,
   MacroStepPayload,
   PlaybackInfo,
   PlaybackStatus,
@@ -92,6 +95,8 @@ export default function App() {
   const [lastCopiedCode, setLastCopiedCode] = useState<string | null>(null);
 
   const [steps, setSteps] = useState<EditableStep[]>([]);
+  const [macroHistory, setMacroHistory] = useState<MacroHistoryItem[]>([]);
+  const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>('idle');
   const [playbackInfo, setPlaybackInfo] = useState<PlaybackInfo | null>(null);
@@ -143,18 +148,25 @@ export default function App() {
     let mounted = true;
     void (async () => {
       try {
-        const [loadedSettings, loadedLayout, loadedQueue, elevation] =
-          await Promise.all([
-            loadAppSettings(),
-            loadLayoutConfig(),
-            loadCodeQueueState(),
-            getElevationStatus(),
-          ]);
+        const [
+          loadedSettings,
+          loadedLayout,
+          loadedQueue,
+          elevation,
+          loadedHistory,
+        ] = await Promise.all([
+          loadAppSettings(),
+          loadLayoutConfig(),
+          loadCodeQueueState(),
+          getElevationStatus(),
+          loadMacroHistory(),
+        ]);
         if (!mounted) return;
         setSettings(loadedSettings);
         setLayout(loadedLayout);
         setCodeQueue(loadedQueue);
         setElevationStatus(elevation);
+        setMacroHistory(loadedHistory);
       } catch (err) {
         if (mounted) setErrorMessage(String(err));
       } finally {
@@ -859,6 +871,97 @@ export default function App() {
     setSteps([]);
   };
 
+  // Auto-save step changes into the active history entry whenever steps update
+  useEffect(() => {
+    if (!activeHistoryId) return;
+    const exported = toExportSteps(steps);
+    setMacroHistory((prev) => {
+      const target = prev.find((item) => item.id === activeHistoryId);
+      if (!target) return prev;
+      if (JSON.stringify(target.steps) === JSON.stringify(exported)) {
+        return prev;
+      }
+      const next = prev.map((item) =>
+        item.id === activeHistoryId
+          ? { ...item, steps: exported, updatedAt: Date.now() }
+          : item,
+      );
+      void saveMacroHistory(next);
+      return next;
+    });
+  }, [steps, activeHistoryId]);
+
+  const handleCreateHistory = useCallback(
+    (rawName: string) => {
+      const id = `hist_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const name = rawName.trim() || `Lịch sử ${macroHistory.length + 1}`;
+      const preserveCurrentSteps = activeHistoryId === null && steps.length > 0;
+      const initialSteps = preserveCurrentSteps ? toExportSteps(steps) : [];
+      const newItem: MacroHistoryItem = {
+        id,
+        name,
+        steps: initialSteps,
+        updatedAt: Date.now(),
+      };
+      setMacroHistory((prev) => {
+        const next = [newItem, ...prev];
+        void saveMacroHistory(next);
+        return next;
+      });
+      setActiveHistoryId(id);
+      if (!preserveCurrentSteps) {
+        setSteps([]);
+      }
+    },
+    [macroHistory.length, activeHistoryId, steps],
+  );
+
+  const handleSelectHistory = useCallback(
+    (id: string) => {
+      const found = macroHistory.find((item) => item.id === id);
+      if (!found) return;
+      setActiveHistoryId(id);
+      setSteps(
+        found.steps.map((item, idx) => ({
+          id: nextStepIdRef.current++,
+          name: item.name || `Step ${idx + 1}`,
+          action: (item.action as StepAction) || 'single_click',
+          x: item.x,
+          y: item.y,
+          delay: item.delay ?? 500,
+          press_duration: item.press_duration ?? 60,
+          keyCombo: item.keyCombo || 'Enter',
+          pasteMode: item.pasteMode || 'ctrl_v_safe',
+          afterPasteKey: item.afterPasteKey ?? 'Enter',
+        })),
+      );
+    },
+    [macroHistory],
+  );
+
+  const handleRenameHistory = useCallback((id: string, nextName: string) => {
+    const trimmed = nextName.trim();
+    if (!trimmed) return;
+    setMacroHistory((prev) => {
+      const next = prev.map((item) =>
+        item.id === id
+          ? { ...item, name: trimmed, updatedAt: Date.now() }
+          : item,
+      );
+      void saveMacroHistory(next);
+      return next;
+    });
+  }, []);
+
+  const handleDeleteHistory = useCallback((id: string) => {
+    setMacroHistory((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      void saveMacroHistory(next);
+      return next;
+    });
+    setActiveHistoryId((prevId) => (prevId === id ? null : prevId));
+  }, []);
+
   const syncCodeQueue = (nextQueue: CodeQueueState) => {
     setCodeQueue(nextQueue);
     void saveCodeQueueState(nextQueue);
@@ -1045,10 +1148,16 @@ export default function App() {
           playbackInfo={playbackInfo}
           hotkeys={settings.hotkeys}
           conflicts={hotkeyConflicts}
+          history={macroHistory}
+          activeHistoryId={activeHistoryId}
           elevationStatus={elevationStatus}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
           onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
+          onCreateHistory={handleCreateHistory}
+          onSelectHistory={handleSelectHistory}
+          onRenameHistory={handleRenameHistory}
+          onDeleteHistory={handleDeleteHistory}
           onPositionChange={(panelPos: Point2D) =>
             updateLayout((prev) => ({ ...prev, panelPos }))
           }

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage::{AppSettings, CodeQueueState, LayoutConfig};
+use storage::{AppSettings, CodeQueueState, LayoutConfig, MacroHistoryItem};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
@@ -143,6 +143,18 @@ fn load_layout_config(app: AppHandle) -> Result<LayoutConfig, String> {
 #[tauri::command]
 fn save_layout_config(app: AppHandle, layout: LayoutConfig) -> Result<(), String> {
     storage::save_layout(&app, &layout)
+}
+
+/// Load saved macro history presets from `app_data_dir()/macro_history.json`.
+#[tauri::command]
+fn load_macro_history(app: AppHandle) -> Result<Vec<MacroHistoryItem>, String> {
+    storage::load_macro_history(&app)
+}
+
+/// Persist saved macro history presets into `app_data_dir()/macro_history.json`.
+#[tauri::command]
+fn save_macro_history(app: AppHandle, items: Vec<MacroHistoryItem>) -> Result<(), String> {
+    storage::save_macro_history(&app, &items)
 }
 
 /// Load persisted List 1 / List 2 code queue and `initialBatch` snapshot.
@@ -393,10 +405,14 @@ async fn paste_next_from_queue(
     }
 
     if send_ctrl_v {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = set_window_click_through(&window, true);
+        }
         let code_for_type = code.clone();
         let mode_clone = mode.clone();
         let after_key_clone = after_key.clone();
         tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let _ = input::restore_external_foreground_window();
             let mut never_cancel = |ms: u64| -> bool {
                 if ms > 0 {
                     std::thread::sleep(Duration::from_millis(ms));
@@ -637,6 +653,8 @@ pub fn run() {
             save_app_settings,
             load_layout_config,
             save_layout_config,
+            load_macro_history,
+            save_macro_history,
             load_code_queue_state,
             save_code_queue_state,
             queue_step_back_one,

@@ -169,9 +169,7 @@ impl PlaybackCoordinator {
         // Wait briefly if a just-stopped worker is finishing modifier cleanup (< 250ms).
         let deadline = Instant::now() + Duration::from_millis(250);
         while guard.worker_running {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return None;
-            };
+            let remaining = deadline.checked_duration_since(Instant::now())?;
             if remaining.is_zero() {
                 return None;
             }
@@ -353,6 +351,7 @@ pub fn cycle_queue_if_needed(queue: &mut CodeQueueState) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_playback_worker(
     app: AppHandle,
     window: WebviewWindow,
@@ -461,6 +460,19 @@ pub fn spawn_playback_worker(
                     break 'cycle;
                 }
 
+                // Re-read step in case the user edited or reordered steps while paused mid-delay.
+                let Some((step, total)) = coordinator.step_at(run_id, idx) else {
+                    break;
+                };
+                let _ = app.emit(
+                    "playback-step",
+                    PlaybackProgress {
+                        current: idx + 1,
+                        total,
+                        run_id,
+                    },
+                );
+
                 let mut wait_fn = |ms: u64| -> bool { coordinator.wait_or_sleep(run_id, ms) };
 
                 match step.action.as_str() {
@@ -525,6 +537,50 @@ pub fn spawn_playback_worker(
                         let Some(code) = next_code else {
                             break;
                         };
+
+                        if step.x != 0 || step.y != 0 {
+                            match input::perform_click_cancellable(
+                                step.x,
+                                step.y,
+                                ClickKind::Single,
+                                step.press_duration,
+                                &mut wait_fn,
+                            ) {
+                                Ok(true) => {
+                                    if !wait_fn(100) {
+                                        if let Ok(mut guard) = shared_queue.lock() {
+                                            guard.list1.insert(0, code);
+                                        }
+                                        break 'cycle;
+                                    }
+                                }
+                                Ok(false) => {
+                                    if let Ok(mut guard) = shared_queue.lock() {
+                                        guard.list1.insert(0, code);
+                                    }
+                                    break 'cycle;
+                                }
+                                Err(err) => {
+                                    if let Ok(mut guard) = shared_queue.lock() {
+                                        guard.list1.insert(0, code);
+                                    }
+                                    logger::append_log(
+                                        &app,
+                                        "ERROR",
+                                        &format!(
+                                            "Pre-paste focus click ({}, {}) failed at step {}: {err}",
+                                            step.x,
+                                            step.y,
+                                            idx + 1
+                                        ),
+                                    );
+                                    emit_error(err);
+                                    break 'cycle;
+                                }
+                            }
+                        } else {
+                            let _ = input::restore_external_foreground_window();
+                        }
 
                         let paste_ok = if step.paste_mode == "type_text" {
                             input::type_text_interruptible(&code, &mut wait_fn)

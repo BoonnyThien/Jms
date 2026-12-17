@@ -136,6 +136,7 @@ pub fn parse_key_combo(raw: &str) -> Result<ParsedKeyCombo, String> {
 }
 
 /// Normalize a key combo string for comparison/conflict detection; returns `None` for empty/"None".
+#[allow(dead_code)]
 pub fn normalize_key_combo(raw: &str) -> Option<String> {
     let parsed = parse_key_combo(raw).ok()?;
     let mut parts = Vec::new();
@@ -259,6 +260,133 @@ mod os_impl {
         }
     }
 
+    /// If our own overlay currently holds keyboard focus on Windows, restore focus
+    /// to the topmost visible external application window directly beneath it.
+    pub fn restore_external_foreground_window() -> Result<bool, String> {
+        use std::thread::sleep;
+        use std::time::Duration;
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowTextLengthW,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, GWL_EXSTYLE,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+
+        let own_pid = std::process::id();
+
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            let mut fg_pid: u32 = 0;
+            unsafe {
+                GetWindowThreadProcessId(fg, &mut fg_pid);
+            }
+            if fg_pid != 0 && fg_pid != own_pid {
+                return Ok(false);
+            }
+        }
+
+        struct SearchState {
+            own_pid: u32,
+            found: HWND,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let state = &mut *(lparam as *mut SearchState);
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return 1;
+            }
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == state.own_pid {
+                return 1;
+            }
+
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TOOLWINDOW) != 0 || (ex_style & WS_EX_NOACTIVATE) != 0 {
+                return 1;
+            }
+
+            if GetWindowTextLengthW(hwnd) <= 0 {
+                return 1;
+            }
+
+            let mut class_buf = [0u16; 128];
+            let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            if class_len > 0 {
+                let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+                if matches!(
+                    class_name.as_str(),
+                    "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "Progman"
+                        | "WorkerW"
+                        | "Windows.UI.Core.CoreWindow"
+                ) {
+                    return 1;
+                }
+            }
+
+            state.found = hwnd;
+            0
+        }
+
+        let mut search = SearchState {
+            own_pid,
+            found: std::ptr::null_mut(),
+        };
+
+        unsafe {
+            EnumWindows(Some(enum_proc), &mut search as *mut SearchState as LPARAM);
+            if !search.found.is_null() && SetForegroundWindow(search.found) != 0 {
+                sleep(Duration::from_millis(80));
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    fn send_mouse_button(
+        down_flag: u32,
+        up_flag: u32,
+        hold_ms: u64,
+        wait_fn: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<bool, String> {
+        let down = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: down_flag,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let up = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: up_flag,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+
+        send_single_input(&down, "Mouse down")?;
+        let continued = wait_fn(hold_ms);
+        // Always release mouse button even when cancelled mid-click
+        let _ = send_single_input(&up, "Mouse up");
+        Ok(continued)
+    }
+
     pub fn perform_click_cancellable(
         x: i32,
         y: i32,
@@ -268,58 +396,33 @@ mod os_impl {
     ) -> Result<bool, String> {
         let hold_ms = press_duration_ms.max(10);
 
-        let mut send_button = |down_flag: u32, up_flag: u32| -> Result<bool, String> {
-            let down = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: down_flag,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            let up = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: up_flag,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-
-            send_single_input(&down, "Mouse down")?;
-            let continued = wait_fn(hold_ms);
-            // Always release mouse button even when cancelled mid-click
-            let _ = send_single_input(&up, "Mouse up");
-            Ok(continued)
-        };
-
         unsafe {
             if SetCursorPos(x, y) == 0 {
-                return Err(format!("SetCursorPos failed for ({x}, {y})"));
+                let os_err = std::io::Error::last_os_error();
+                if os_err.raw_os_error() == Some(5) {
+                    return Err(format!(
+                        "Windows chặn SetCursorPos({x}, {y}) do cửa sổ đích đang chạy quyền Administrator (UIPI). Hãy bấm \"Chạy Admin\"."
+                    ));
+                }
+                return Err(format!("SetCursorPos failed for ({x}, {y}): {os_err}"));
             }
         }
 
         match kind {
-            ClickKind::Single => send_button(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-            ClickKind::Right => send_button(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            ClickKind::Single => {
+                send_mouse_button(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_ms, wait_fn)
+            }
+            ClickKind::Right => {
+                send_mouse_button(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, hold_ms, wait_fn)
+            }
             ClickKind::Double => {
-                if !send_button(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)? {
+                if !send_mouse_button(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_ms, wait_fn)? {
                     return Ok(false);
                 }
                 if !wait_fn(50) {
                     return Ok(false);
                 }
-                send_button(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+                send_mouse_button(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_ms, wait_fn)
             }
         }
     }
@@ -603,6 +706,10 @@ mod os_impl {
         Ok(())
     }
 
+    pub fn restore_external_foreground_window() -> Result<bool, String> {
+        Ok(false)
+    }
+
     pub fn perform_click_cancellable(
         x: i32,
         y: i32,
@@ -807,6 +914,10 @@ mod os_impl {
 
     pub fn release_all_modifiers() {}
 
+    pub fn restore_external_foreground_window() -> Result<bool, String> {
+        Ok(false)
+    }
+
     pub fn perform_click_cancellable(
         _x: i32,
         _y: i32,
@@ -840,8 +951,8 @@ mod os_impl {
 }
 
 pub use os_impl::{
-    perform_click_cancellable, release_all_modifiers, send_key_combo, send_paste_ctrl_v_safe,
-    type_text_interruptible,
+    perform_click_cancellable, release_all_modifiers, restore_external_foreground_window,
+    send_key_combo, send_paste_ctrl_v_safe, type_text_interruptible,
 };
 
 /// Convenience helper for recording pass-through clicks.
@@ -857,6 +968,7 @@ pub fn click_at(x: i32, y: i32) -> Result<(), String> {
 }
 
 /// Convenience helper for manual "Copy & Paste next" action outside playback loop.
+#[allow(dead_code)]
 pub fn send_paste_shortcut() -> Result<(), String> {
     let mut never_cancel = |ms: u64| -> bool {
         if ms > 0 {

@@ -132,3 +132,10 @@ export interface SnapGuideLines {
   verticalX: number | null;
   horizontalY: number | null;
 }
+
+export interface MacroHistoryItem {
+  id: string;
+  name: string;
+  steps: MacroStepPayload[];
+  updatedAt: number;
+}

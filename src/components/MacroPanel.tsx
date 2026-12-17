@@ -12,6 +12,7 @@ import type {
   ElevationStatus,
   HotkeyBindings,
   HotkeyConflict,
+  MacroHistoryItem,
   MacroStepPayload,
   PasteMode,
   PlaybackInfo,
@@ -22,6 +23,7 @@ import type {
   StepAction,
 } from '../types/macro';
 import { isNoneKeyCombo, normalizeAccelerator } from '../utils/hotkeys';
+import { HistorySettings } from './HistorySettings';
 import { HotkeySettings } from './HotkeySettings';
 import { KeyComboChip } from './KeyComboChip';
 
@@ -38,10 +40,16 @@ interface MacroPanelProps {
   playbackInfo: PlaybackInfo | null;
   hotkeys: HotkeyBindings;
   conflicts: HotkeyConflict[];
+  history: MacroHistoryItem[];
+  activeHistoryId: string | null;
   elevationStatus: ElevationStatus | null;
   errorMessage: string | null;
   onDismissError: () => void;
   onRelaunchAsAdmin: () => void;
+  onCreateHistory: (name: string) => void;
+  onSelectHistory: (id: string) => void;
+  onRenameHistory: (id: string, nextName: string) => void;
+  onDeleteHistory: (id: string) => void;
   onPositionChange: (pos: Point2D) => void;
   onToggleCollapsed: () => void;
   onToggleSnap: (enabled: boolean) => void;
@@ -148,6 +156,12 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       onCapturingKeyChange,
       onDraggingChange,
       onClosePanel,
+      history,
+      activeHistoryId,
+      onCreateHistory,
+      onSelectHistory,
+      onRenameHistory,
+      onDeleteHistory,
     },
     forwardedRef,
   ) {
@@ -164,7 +178,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       onSnapGuidesChange,
     });
 
-    const [activeTab, setActiveTab] = useState<'steps' | 'hotkeys'>('steps');
+    const [activeTab, setActiveTab] = useState<'steps' | 'hotkeys' | 'history'>('steps');
     const [adminWarningDismissed, setAdminWarningDismissed] = useState(false);
 
     // Drag state for row reordering & palette block drop-insert
@@ -482,6 +496,18 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                       <span className="w-2 h-2 rounded-full bg-amber-400" />
                     )}
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('history')}
+                    className={[
+                      'px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1',
+                      activeTab === 'history'
+                        ? 'bg-sky-500/25 text-sky-200'
+                        : 'text-white/45 hover:text-white/80',
+                    ].join(' ')}
+                  >
+                    <span>🕘 Lịch sử ({history.length})</span>
+                  </button>
                 </div>
                 <div className="flex items-center gap-1.5">
                   {elevationStatus?.supported && (
@@ -518,6 +544,22 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                   conflicts={conflicts}
                   onChange={onHotkeysChange}
                   onCapturingChange={onCapturingKeyChange}
+                />
+              ) : activeTab === 'history' ? (
+                <HistorySettings
+                  items={history}
+                  activeId={activeHistoryId}
+                  disabled={isEditLocked}
+                  onCreateNew={(name) => {
+                    onCreateHistory(name);
+                    setActiveTab('steps');
+                  }}
+                  onSelect={(id) => {
+                    onSelectHistory(id);
+                    setActiveTab('steps');
+                  }}
+                  onRename={onRenameHistory}
+                  onDelete={onDeleteHistory}
                 />
               ) : (
                 <>
@@ -1027,11 +1069,13 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                   )}
 
                   {/* ═══════ FOOTER ═══════ */}
-                  <div className="px-3 py-2 border-t border-white/5 flex items-center justify-between flex-shrink-0">
-                    <span className="text-[10px] text-white/30 font-mono">
-                      {steps.length} bước
+                  <div className="px-3 py-2 border-t border-white/5 flex items-center justify-between gap-2 flex-shrink-0">
+                    <span className="text-[10px] text-white/35 font-mono truncate">
+                      {activeHistoryId
+                        ? `🕘 ${history.find((h) => h.id === activeHistoryId)?.name ?? 'Lịch sử'} · ${steps.length} bước`
+                        : `${steps.length} bước`}
                     </span>
-                    <span className="text-[10px] text-white/25">
+                    <span className="text-[10px] text-white/25 flex-shrink-0">
                       Phát: {hotkeys.playPause || '—'} · Ngắt khẩn cấp:{' '}
                       {hotkeys.emergencyStop || '—'}
                     </span>

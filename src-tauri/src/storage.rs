@@ -106,6 +106,17 @@ impl Default for LayoutConfig {
     }
 }
 
+/// A single saved macro history preset persisted under `app_data_dir()/macro_history.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroHistoryItem {
+    pub id: String,
+    pub name: String,
+    pub steps: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
 /// Dual-list 12-digit code queue + original batch snapshot persisted under `app_data_dir()/code_queue.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -268,6 +279,14 @@ pub fn load_code_queue(app: &AppHandle) -> Result<CodeQueueState, String> {
 
 pub fn save_code_queue(app: &AppHandle, queue: &CodeQueueState) -> Result<(), String> {
     save_json(app, "code_queue.json", queue)
+}
+
+pub fn load_macro_history(app: &AppHandle) -> Result<Vec<MacroHistoryItem>, String> {
+    load_json_or_default(app, "macro_history.json")
+}
+
+pub fn save_macro_history(app: &AppHandle, items: &[MacroHistoryItem]) -> Result<(), String> {
+    save_json(app, "macro_history.json", &items)
 }
 
 #[cfg(test)]

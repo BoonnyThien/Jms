@@ -13,6 +13,7 @@ import type {
   CodeQueueUpdate,
   ElevationStatus,
   LayoutConfig,
+  MacroHistoryItem,
   MacroStepPayload,
   PasteMode,
   PlaybackDoneEvent,
@@ -68,6 +69,7 @@ const WEB_SETTINGS_KEY = 'jms-web-preview-settings';
 const WEB_LAYOUT_KEY = 'jms-web-preview-layout';
 const WEB_QUEUE_KEY = 'jms-web-preview-queue';
 const WEB_MACRO_KEY = 'jms-web-preview-macro';
+const WEB_HISTORY_KEY = 'jms-web-preview-history';
 
 interface PlaybackHandlers {
   onStep: (info: PlaybackInfo) => void;
@@ -374,6 +376,32 @@ export async function saveLayoutConfig(layout: LayoutConfig): Promise<void> {
     return;
   }
   await invoke('save_layout_config', { layout: normalized });
+}
+
+export async function loadMacroHistory(): Promise<MacroHistoryItem[]> {
+  if (!isTauri()) {
+    try {
+      const raw = window.localStorage.getItem(WEB_HISTORY_KEY);
+      if (!raw) return [];
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as MacroHistoryItem[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  return invoke<MacroHistoryItem[]>('load_macro_history');
+}
+
+export async function saveMacroHistory(items: MacroHistoryItem[]): Promise<void> {
+  if (!isTauri()) {
+    try {
+      window.localStorage.setItem(WEB_HISTORY_KEY, JSON.stringify(items));
+    } catch {
+      // Ignore storage errors
+    }
+    return;
+  }
+  await invoke('save_macro_history', { items });
 }
 
 export async function loadCodeQueueState(): Promise<CodeQueueState> {

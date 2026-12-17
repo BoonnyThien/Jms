@@ -130,3 +130,22 @@
   ```bash
   git checkout main && git reset --hard 57b2bb1
   ```
+
+---
+
+## Phiên #7 — Sửa biên dịch Windows, Cải tiến Dán mã JMS PC, Tab Lịch sử & Phát hành Tag `v3.1.1` (`DONE`)
+* **Thời gian:** `2026-12-17 22:09 (+07:00)`
+* **Nhánh:** `main`
+* **Rollback To (Trước phiên):** `53956d4` (`v3.1.0`)
+* **Checkpoint (Code):** `857d803`
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * Sửa lỗi biên dịch Windows `E0501` trong `src-tauri/src/input.rs` (`perform_click_cancellable`) và xử lý toàn bộ cảnh báo `cargo clippy -- -D warnings`.
+  * Bổ sung `restore_external_foreground_window()` (tự trả focus về cửa sổ đích khi dán), báo lỗi UIPI rõ cho `SetCursorPos`, hỗ trợ click tọa độ `(x, y)` trước khi dán và đọc lại bước sau khi tạm dừng giữa delay trong `src-tauri/src/playback.rs` & `src-tauri/src/lib.rs`.
+  * Thêm tính năng **🕘 Lịch sử** (`src/components/HistorySettings.tsx`, `src-tauri/src/storage.rs` lưu `macro_history.json`, tích hợp vào `MacroPanel.tsx`, `App.tsx`, `tauriApi.ts`, `macro.ts`): thêm mới tự lưu & nhảy sang `Bước Macro`, sửa tên inline, chọn nạp lại, xóa và tự động lưu khi chỉnh sửa bước.
+  * Đồng bộ nâng phiên bản lên `3.1.1` tại `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json` và đẩy tag `v3.1.1` để `.github/workflows/release.yml` tự động build & phát hành bản Windows/Linux.
+* **Kiểm tra:** `npm run build` (`47 modules`), `cargo clippy -- -D warnings`, `cargo test --lib` (`5/5 PASS`) và `cargo build` trên Windows đều đạt `0` lỗi.
+* **Lệnh khôi phục về `v3.1.0` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard 53956d4
+  ```

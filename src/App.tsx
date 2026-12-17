@@ -1,22 +1,30 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FloatingCodeList } from './components/FloatingCodeList';
 import { FloatingControls } from './components/FloatingControls';
 import { MacroPanel, toExportSteps } from './components/MacroPanel';
 import {
+  DEFAULT_LAYOUT,
   DEFAULT_SETTINGS,
   bindGlobalShortcut,
   executeSequence,
   getCursorViewportPos,
+  getElevationStatus,
   isDesktopRuntime,
   loadAppSettings,
   loadCodeQueueState,
+  loadLayoutConfig,
   loadMacro,
   pasteNextFromQueue,
   pausePlayback,
+  queueResetBatch,
+  queueResetFromIndex,
+  queueStepBackOne,
   recordClick,
+  relaunchAsAdmin,
   resumePlayback,
   saveAppSettings,
   saveCodeQueueState,
+  saveLayoutConfig,
   saveMacro,
   setClickThrough,
   startRecording,
@@ -28,20 +36,36 @@ import type {
   AppSettings,
   CodeQueueState,
   EditableStep,
+  ElevationStatus,
   HotkeyBindings,
+  LayoutConfig,
   MacroStepPayload,
   PlaybackInfo,
   PlaybackStatus,
   Point2D,
+  SnapGuideLines,
   StepAction,
+  ToolbarButtonId,
 } from './types/macro';
-import { matchesAccelerator } from './utils/hotkeys';
+import {
+  detectHotkeyMacroConflicts,
+  matchesAccelerator,
+} from './utils/hotkeys';
 
 interface Ripple {
   id: number;
   x: number;
   y: number;
 }
+
+const STEP_LABELS: Record<StepAction, string> = {
+  single_click: 'Click',
+  double_click: '2× Click',
+  right_click: 'Chuột phải',
+  key_press: 'Phím ấn',
+  paste_next_code: 'Dán mã',
+  pause_macro: 'Tạm dừng',
+};
 
 export default function App() {
   const isDesktop = isDesktopRuntime();
@@ -52,13 +76,18 @@ export default function App() {
   const nextRippleIdRef = useRef(1);
   const lastIgnoreRef = useRef<boolean | null>(null);
   const isDraggingRef = useRef(false);
+  const activeRunIdRef = useRef(0);
+  const runAbortRef = useRef<AbortController | null>(null);
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [layout, setLayout] = useState<LayoutConfig>(DEFAULT_LAYOUT);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
-  const [codeListOpen, setCodeListOpen] = useState(false);
+  const [elevationStatus, setElevationStatus] =
+    useState<ElevationStatus | null>(null);
   const [codeQueue, setCodeQueue] = useState<CodeQueueState>({
     list1: [],
     list2: [],
+    initialBatch: [],
   });
   const [lastCopiedCode, setLastCopiedCode] = useState<string | null>(null);
 
@@ -68,8 +97,18 @@ export default function App() {
   const [playbackInfo, setPlaybackInfo] = useState<PlaybackInfo | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [ripples, setRipples] = useState<Ripple[]>([]);
+  const [snapGuides, setSnapGuides] = useState<SnapGuideLines | null>(null);
+  const [capturingKeysCount, setCapturingKeysCount] = useState(0);
 
-  const isBusy = playbackStatus !== 'idle';
+  const isRunning = playbackStatus === 'running';
+  const isPaused = playbackStatus === 'paused';
+  const isBusy = isRunning || isPaused;
+  const isCapturingKey = capturingKeysCount > 0;
+
+  const hotkeyConflicts = useMemo(
+    () => detectHotkeyMacroConflicts(settings.hotkeys, steps),
+    [settings.hotkeys, steps],
+  );
 
   const updateSettings = useCallback(
     (updater: (prev: AppSettings) => AppSettings) => {
@@ -82,19 +121,40 @@ export default function App() {
     [],
   );
 
-  // Load persisted settings & code queue on startup
+  const updateLayout = useCallback(
+    (updater: (prev: LayoutConfig) => LayoutConfig) => {
+      setLayout((prev) => {
+        const next = updater(prev);
+        void saveLayoutConfig(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleCapturingKeyChange = useCallback((capturing: boolean) => {
+    setCapturingKeysCount((prev) =>
+      Math.max(0, prev + (capturing ? 1 : -1)),
+    );
+  }, []);
+
+  // Load persisted settings, layout, queue, and elevation status on startup
   useEffect(() => {
     let mounted = true;
     void (async () => {
       try {
-        const [loadedSettings, loadedQueue] = await Promise.all([
-          loadAppSettings(),
-          loadCodeQueueState(),
-        ]);
+        const [loadedSettings, loadedLayout, loadedQueue, elevation] =
+          await Promise.all([
+            loadAppSettings(),
+            loadLayoutConfig(),
+            loadCodeQueueState(),
+            getElevationStatus(),
+          ]);
         if (!mounted) return;
         setSettings(loadedSettings);
-        setCodeListOpen(loadedSettings.runMode === 'code_paste');
+        setLayout(loadedLayout);
         setCodeQueue(loadedQueue);
+        setElevationStatus(elevation);
       } catch (err) {
         if (mounted) setErrorMessage(String(err));
       } finally {
@@ -107,7 +167,7 @@ export default function App() {
     };
   }, []);
 
-  // Subscribe to playback & live queue events
+  // Subscribe to playback & live queue events (filtered by monotonic runId)
   useEffect(() => {
     let disposed = false;
     let cleanup: (() => void) | undefined;
@@ -115,19 +175,61 @@ export default function App() {
     const setup = async () => {
       try {
         const unlisten = await subscribePlaybackEvents({
-          onStep: (info) => setPlaybackInfo(info),
-          onState: (status) => setPlaybackStatus(status),
+          onStep: (info) => {
+            if (
+              info.runId &&
+              activeRunIdRef.current !== 0 &&
+              info.runId < activeRunIdRef.current
+            ) {
+              return;
+            }
+            if (info.runId) activeRunIdRef.current = info.runId;
+            setPlaybackInfo(info);
+          },
+          onState: (event) => {
+            if (
+              event.runId &&
+              activeRunIdRef.current !== 0 &&
+              event.runId < activeRunIdRef.current
+            ) {
+              return;
+            }
+            if (event.runId) activeRunIdRef.current = event.runId;
+            setPlaybackStatus(event.status);
+          },
           onQueueUpdate: (update) => {
-            setCodeQueue({ list1: update.list1, list2: update.list2 });
+            setCodeQueue({
+              list1: update.list1,
+              list2: update.list2,
+              initialBatch: update.initialBatch,
+            });
             if (update.activeCode) {
               setLastCopiedCode(update.activeCode);
             }
           },
-          onDone: () => {
+          onDone: (event) => {
+            if (
+              event.runId &&
+              activeRunIdRef.current !== 0 &&
+              event.runId < activeRunIdRef.current
+            ) {
+              return;
+            }
+            runAbortRef.current?.abort();
+            runAbortRef.current = null;
             setPlaybackStatus('idle');
             setPlaybackInfo(null);
           },
-          onError: (message) => setErrorMessage(message),
+          onError: (event) => {
+            if (
+              event.runId &&
+              activeRunIdRef.current !== 0 &&
+              event.runId < activeRunIdRef.current
+            ) {
+              return;
+            }
+            setErrorMessage(event.message);
+          },
         });
         if (disposed) {
           unlisten();
@@ -149,7 +251,10 @@ export default function App() {
     };
   }, []);
 
-  // Multi-region hit-testing for transparent desktop overlay
+  // Multi-region hit-testing:
+  // - RECORDING: full overlay capture
+  // - RUNNING: keep ONLY FloatingControls interactive (so Pause / Emergency Stop remain clickable by mouse!)
+  // - IDLE & PAUSED: all visible panels/lists/controls interactive
   useEffect(() => {
     if (!isDesktop) return undefined;
 
@@ -172,13 +277,6 @@ export default function App() {
       };
     }
 
-    if (isBusy) {
-      void updateClickThrough(true);
-      return () => {
-        cancelled = true;
-      };
-    }
-
     const syncHoverHitTest = async () => {
       if (cancelled) return;
       if (isDraggingRef.current) {
@@ -186,13 +284,16 @@ export default function App() {
         return;
       }
 
-      const targets = [
-        fabRef.current,
-        panelRef.current,
-        codeListRef.current,
-      ].filter((el): el is HTMLDivElement => el !== null);
+      const targets = (
+        isRunning
+          ? [fabRef.current]
+          : [fabRef.current, panelRef.current, codeListRef.current]
+      ).filter((el): el is HTMLDivElement => el !== null);
 
-      if (targets.length === 0) return;
+      if (targets.length === 0) {
+        await updateClickThrough(true);
+        return;
+      }
 
       try {
         const cursor = await getCursorViewportPos();
@@ -217,13 +318,21 @@ export default function App() {
     void syncHoverHitTest();
     const timer = window.setInterval(() => {
       void syncHoverHitTest();
-    }, 40);
+    }, 35);
 
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isDesktop, isRecording, isBusy, settings.panelOpen, codeListOpen, settings.runMode]);
+  }, [
+    isDesktop,
+    isRecording,
+    isRunning,
+    isPaused,
+    layout.panelOpen,
+    layout.codeListOpen,
+    settings.runMode,
+  ]);
 
   const handleDraggingChange = useCallback((dragging: boolean) => {
     isDraggingRef.current = dragging;
@@ -268,11 +377,19 @@ export default function App() {
         const hasPasteStep = exportSteps.some(
           (step) => step.action === 'paste_next_code',
         );
-        if (hasPasteStep && codeQueue.list1.length === 0 && codeQueue.list2.length === 0) {
+        if (
+          hasPasteStep &&
+          codeQueue.list1.length === 0 &&
+          codeQueue.list2.length === 0
+        ) {
           setErrorMessage('Chế độ Dán mã cần ít nhất 1 mã trong List 1.');
           return;
         }
       }
+
+      runAbortRef.current?.abort();
+      const controller = new AbortController();
+      runAbortRef.current = controller;
 
       setErrorMessage(null);
       setPlaybackStatus('running');
@@ -286,7 +403,7 @@ export default function App() {
           codeQueue,
           settings.repeatAfterCycle,
         );
-        if (!started) {
+        if (!started || controller.signal.aborted) {
           setPlaybackStatus('idle');
           setPlaybackInfo(null);
         }
@@ -310,16 +427,30 @@ export default function App() {
       if (playbackStatus === 'running') {
         await pausePlayback();
       } else if (playbackStatus === 'paused') {
-        await resumePlayback();
+        // Send any step/delay/queue edits made while paused!
+        await resumePlayback(
+          toExportSteps(steps),
+          codeQueue,
+          settings.repeatAfterCycle,
+        );
       } else {
         await handleExecute(toExportSteps(steps));
       }
     } catch (err) {
       setErrorMessage(String(err));
     }
-  }, [playbackStatus, handleExecute, steps]);
+  }, [
+    playbackStatus,
+    handleExecute,
+    steps,
+    codeQueue,
+    settings.repeatAfterCycle,
+  ]);
 
   const handleStopPlayback = useCallback(async () => {
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
+    activeRunIdRef.current += 1;
     try {
       await stopPlayback();
     } catch (err) {
@@ -334,26 +465,84 @@ export default function App() {
     if (isRecording || isBusy) return;
     updateSettings((prev) => {
       const nextMode = prev.runMode === 'click' ? 'code_paste' : 'click';
-      setCodeListOpen(nextMode === 'code_paste');
+      updateLayout((prevLayout) => ({
+        ...prevLayout,
+        codeListOpen: nextMode === 'code_paste',
+      }));
       return { ...prev, runMode: nextMode };
     });
-  }, [isRecording, isBusy, updateSettings]);
+  }, [isRecording, isBusy, updateSettings, updateLayout]);
 
   const handleManualPasteNext = useCallback(async () => {
-    if (isRecording || isBusy) return;
+    if (isRecording || isRunning) return;
     setErrorMessage(null);
     try {
-      const updated = await pasteNextFromQueue(isDesktop, codeQueue);
-      setCodeQueue({ list1: updated.list1, list2: updated.list2 });
+      const pasteStep = steps.find((s) => s.action === 'paste_next_code');
+      const updated = await pasteNextFromQueue(
+        isDesktop,
+        codeQueue,
+        pasteStep?.pasteMode ?? 'ctrl_v_safe',
+        pasteStep?.afterPasteKey ?? 'None',
+      );
+      setCodeQueue({
+        list1: updated.list1,
+        list2: updated.list2,
+        initialBatch: updated.initialBatch,
+      });
       if (updated.activeCode) {
         setLastCopiedCode(updated.activeCode);
       }
     } catch (err) {
       setErrorMessage(String(err));
     }
-  }, [isRecording, isBusy, isDesktop, codeQueue]);
+  }, [isRecording, isRunning, isDesktop, codeQueue, steps]);
 
-  // Keep latest handlers for global shortcuts without re-registering on every render
+  const handleStepBackOne = useCallback(async () => {
+    if (isRecording || isRunning) return;
+    setErrorMessage(null);
+    try {
+      const updated = await queueStepBackOne(codeQueue);
+      setCodeQueue(updated);
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  }, [isRecording, isRunning, codeQueue]);
+
+  const handleResetFromSelected = useCallback(
+    async (selectedIndex: number) => {
+      if (isRecording || isRunning) return;
+      setErrorMessage(null);
+      try {
+        const updated = await queueResetFromIndex(selectedIndex, codeQueue);
+        setCodeQueue(updated);
+      } catch (err) {
+        setErrorMessage(String(err));
+      }
+    },
+    [isRecording, isRunning, codeQueue],
+  );
+
+  const handleResetFullBatch = useCallback(async () => {
+    if (isRecording || isRunning) return;
+    setErrorMessage(null);
+    try {
+      const updated = await queueResetBatch(codeQueue);
+      setCodeQueue(updated);
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  }, [isRecording, isRunning, codeQueue]);
+
+  const handleRelaunchAsAdmin = useCallback(async () => {
+    setErrorMessage(null);
+    try {
+      await relaunchAsAdmin();
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  }, []);
+
+  // Keep latest handlers for global shortcuts
   const shortcutHandlersRef = useRef({
     playPause: () => {},
     emergencyStop: () => {},
@@ -384,7 +573,8 @@ export default function App() {
     isBusy,
   ]);
 
-  // Register custom global shortcuts (Desktop) or window keydown listener (Web Preview)
+  // Register custom global shortcuts; temporarily disable playPause while RUNNING
+  // (infinite-loop prevention) and pause all shortcuts while user is capturing a key chip.
   useEffect(() => {
     if (!settingsLoaded) return undefined;
 
@@ -392,6 +582,8 @@ export default function App() {
 
     if (!isDesktop) {
       const handleKeyDown = (event: KeyboardEvent) => {
+        if (isCapturingKey) return;
+
         const target = event.target as HTMLElement | null;
         const isTypingField =
           target?.tagName === 'INPUT' ||
@@ -405,7 +597,10 @@ export default function App() {
         if (matchesAccelerator(event, hotkeys.emergencyStop)) {
           event.preventDefault();
           shortcutHandlersRef.current.emergencyStop();
-        } else if (matchesAccelerator(event, hotkeys.playPause)) {
+        } else if (
+          !isRunning &&
+          matchesAccelerator(event, hotkeys.playPause)
+        ) {
           event.preventDefault();
           shortcutHandlersRef.current.playPause();
         } else if (matchesAccelerator(event, hotkeys.toggleRecord)) {
@@ -426,23 +621,40 @@ export default function App() {
       };
     }
 
+    if (isCapturingKey) {
+      return undefined;
+    }
+
     let disposed = false;
     const unregisters: (() => Promise<void>)[] = [];
 
     const bindAll = async () => {
       const pairs: [string, () => void][] = [
-        [hotkeys.playPause, () => shortcutHandlersRef.current.playPause()],
         [
           hotkeys.emergencyStop,
           () => shortcutHandlersRef.current.emergencyStop(),
         ],
-        [
+      ];
+
+      // Suspend playPause global shortcut while RUNNING to prevent self-triggering loops
+      if (!isRunning) {
+        pairs.push([
+          hotkeys.playPause,
+          () => shortcutHandlersRef.current.playPause(),
+        ]);
+        pairs.push([
           hotkeys.toggleRecord,
           () => shortcutHandlersRef.current.toggleRecord(),
-        ],
-        [hotkeys.toggleMode, () => shortcutHandlersRef.current.toggleMode()],
-        [hotkeys.pasteNext, () => shortcutHandlersRef.current.pasteNext()],
-      ];
+        ]);
+        pairs.push([
+          hotkeys.toggleMode,
+          () => shortcutHandlersRef.current.toggleMode(),
+        ]);
+        pairs.push([
+          hotkeys.pasteNext,
+          () => shortcutHandlersRef.current.pasteNext(),
+        ]);
+      }
 
       const seen = new Set<string>();
       for (const [acc, handler] of pairs) {
@@ -473,7 +685,7 @@ export default function App() {
         void fn();
       }
     };
-  }, [isDesktop, settingsLoaded, settings.hotkeys]);
+  }, [isDesktop, settingsLoaded, settings.hotkeys, isRunning, isCapturingKey]);
 
   const handleOverlayClick = async (event: React.MouseEvent<HTMLDivElement>) => {
     if (!isRecording) return;
@@ -515,6 +727,9 @@ export default function App() {
             y: recorded.y,
             delay: recorded.delay,
             press_duration: recorded.press_duration ?? 60,
+            keyCombo: recorded.keyCombo || 'Enter',
+            pasteMode: recorded.pasteMode || 'ctrl_v_safe',
+            afterPasteKey: recorded.afterPasteKey ?? 'Enter',
           },
         ]);
       }
@@ -546,6 +761,9 @@ export default function App() {
             y: item.y,
             delay: item.delay ?? 500,
             press_duration: item.press_duration ?? 60,
+            keyCombo: item.keyCombo || 'Enter',
+            pasteMode: item.pasteMode || 'ctrl_v_safe',
+            afterPasteKey: item.afterPasteKey ?? 'Enter',
           })),
         );
       }
@@ -554,34 +772,82 @@ export default function App() {
     }
   };
 
-  const handleAddPasteStep = () => {
-    setSteps((prev) => [
-      ...prev,
-      {
+  const createEditableStep = (action: StepAction): EditableStep => ({
+    id: nextStepIdRef.current++,
+    name: STEP_LABELS[action],
+    action,
+    x: 0,
+    y: 0,
+    delay: action === 'single_click' || action === 'double_click' || action === 'right_click' ? 500 : 300,
+    press_duration: 60,
+    keyCombo: 'Enter',
+    pasteMode: 'ctrl_v_safe',
+    afterPasteKey: 'Enter',
+  });
+
+  const handleInsertStep = (action: StepAction, atIndex?: number) => {
+    if (isRecording || isRunning) return;
+    setSteps((prev) => {
+      const nextStep = createEditableStep(action);
+      if (
+        atIndex === undefined ||
+        atIndex < 0 ||
+        atIndex >= prev.length
+      ) {
+        return [...prev, nextStep];
+      }
+      const copy = [...prev];
+      copy.splice(atIndex, 0, nextStep);
+      return copy;
+    });
+  };
+
+  const handleDuplicateStep = (id: number) => {
+    if (isRecording || isRunning) return;
+    setSteps((prev) => {
+      const index = prev.findIndex((s) => s.id === id);
+      if (index === -1) return prev;
+      const src = prev[index];
+      const clone: EditableStep = {
+        ...src,
         id: nextStepIdRef.current++,
-        name: `Dán mã ${prev.length + 1}`,
-        action: 'paste_next_code',
-        x: 0,
-        y: 0,
-        delay: 300,
-        press_duration: 60,
-      },
-    ]);
+      };
+      const copy = [...prev];
+      copy.splice(index + 1, 0, clone);
+      return copy;
+    });
+  };
+
+  const handleReorderStep = (fromIndex: number, toIndex: number) => {
+    if (isRecording || isRunning) return;
+    setSteps((prev) => {
+      if (
+        fromIndex < 0 ||
+        fromIndex >= prev.length ||
+        toIndex < 0 ||
+        toIndex >= prev.length ||
+        fromIndex === toIndex
+      ) {
+        return prev;
+      }
+      const copy = [...prev];
+      const [moved] = copy.splice(fromIndex, 1);
+      copy.splice(toIndex, 0, moved);
+      return copy;
+    });
   };
 
   const handleUpdateStep = (
     id: number,
-    field: 'action' | 'x' | 'y' | 'delay',
-    value: string | number,
+    patch: Partial<
+      Pick<
+        EditableStep,
+        'action' | 'x' | 'y' | 'delay' | 'keyCombo' | 'pasteMode' | 'afterPasteKey'
+      >
+    >,
   ) => {
     setSteps((prev) =>
-      prev.map((step) => {
-        if (step.id !== id) return step;
-        if (field === 'action') {
-          return { ...step, action: value as StepAction };
-        }
-        return { ...step, [field]: Number(value) };
-      }),
+      prev.map((step) => (step.id === id ? { ...step, ...patch } : step)),
     );
   };
 
@@ -598,6 +864,16 @@ export default function App() {
     void saveCodeQueueState(nextQueue);
   };
 
+  const handleToggleButtonVisibility = (id: ToolbarButtonId) => {
+    updateLayout((prev) => {
+      const isCurrentlyHidden = prev.hiddenButtons.includes(id);
+      const nextHidden = isCurrentlyHidden
+        ? prev.hiddenButtons.filter((btn) => btn !== id)
+        : [...prev.hiddenButtons, id];
+      return { ...prev, hiddenButtons: nextHidden };
+    });
+  };
+
   return (
     <div
       className={
@@ -605,6 +881,21 @@ export default function App() {
       }
       onClick={handleOverlayClick}
     >
+      {/* Magnetic Snap Guide Lines */}
+      {snapGuides?.verticalX !== null && snapGuides?.verticalX !== undefined && (
+        <div
+          className="snap-guide-v"
+          style={{ left: `${snapGuides.verticalX}px` }}
+        />
+      )}
+      {snapGuides?.horizontalY !== null &&
+        snapGuides?.horizontalY !== undefined && (
+          <div
+            className="snap-guide-h"
+            style={{ top: `${snapGuides.horizontalY}px` }}
+          />
+        )}
+
       {ripples.map((ripple) => (
         <div
           key={ripple.id}
@@ -621,86 +912,131 @@ export default function App() {
         </div>
       )}
 
-      {/* ═══════ FLOATING CONTROLS (FAB) ═══════ */}
+      {/* ═══════ FLOATING CONTROLS (FAB / TOOLBAR) ═══════ */}
       <FloatingControls
         ref={fabRef}
-        pos={settings.fabPos}
-        compact={settings.fabCompact}
+        pos={layout.fabPos}
+        peerRefs={[panelRef, codeListRef]}
+        snapEnabled={layout.snapEnabled}
+        compact={layout.fabCompact}
+        orientation={layout.fabOrientation}
+        toolbarOrder={layout.toolbarOrder}
+        hiddenButtons={layout.hiddenButtons}
         runMode={settings.runMode}
         isRecording={isRecording}
         playbackStatus={playbackStatus}
         hasSteps={steps.length > 0}
-        panelOpen={settings.panelOpen}
-        listOpen={codeListOpen}
+        panelOpen={layout.panelOpen}
+        listOpen={layout.codeListOpen}
         list1Count={codeQueue.list1.length}
+        hasBatchCodes={
+          codeQueue.list1.length > 0 ||
+          codeQueue.list2.length > 0 ||
+          codeQueue.initialBatch.length > 0
+        }
         hotkeysSummary={{
           playPause: settings.hotkeys.playPause,
           toggleMode: settings.hotkeys.toggleMode,
+          emergencyStop: settings.hotkeys.emergencyStop,
         }}
-        onPositionChange={(pos: Point2D) =>
-          updateSettings((prev) => ({ ...prev, fabPos: pos }))
+        onPositionChange={(fabPos: Point2D) =>
+          updateLayout((prev) => ({ ...prev, fabPos }))
         }
         onDraggingChange={handleDraggingChange}
+        onSnapGuidesChange={setSnapGuides}
         onToggleCompact={() =>
-          updateSettings((prev) => ({
+          updateLayout((prev) => ({
             ...prev,
             fabCompact: !prev.fabCompact,
           }))
         }
-        onToggleMode={handleToggleMode}
-        onTogglePanel={() =>
-          updateSettings((prev) => ({
+        onToggleOrientation={() =>
+          updateLayout((prev) => ({
             ...prev,
-            panelOpen: !prev.panelOpen,
+            fabOrientation:
+              prev.fabOrientation === 'horizontal' ? 'vertical' : 'horizontal',
           }))
         }
-        onToggleList={() => setCodeListOpen((prev) => !prev)}
+        onToggleSnap={(snapEnabled) =>
+          updateLayout((prev) => ({ ...prev, snapEnabled }))
+        }
+        onToolbarOrderChange={(toolbarOrder) =>
+          updateLayout((prev) => ({ ...prev, toolbarOrder }))
+        }
+        onToggleButtonVisibility={handleToggleButtonVisibility}
+        onToggleMode={handleToggleMode}
+        onTogglePanel={() =>
+          updateLayout((prev) => ({ ...prev, panelOpen: !prev.panelOpen }))
+        }
+        onToggleList={() =>
+          updateLayout((prev) => ({
+            ...prev,
+            codeListOpen: !prev.codeListOpen,
+          }))
+        }
         onToggleRecord={handleToggleRecord}
         onPlayOrPause={() => void handlePauseOrResume()}
         onStopPlayback={() => void handleStopPlayback()}
+        onQuickReset={() => void handleResetFullBatch()}
       />
 
-      {/* ═══════ FLOATING 12-DIGIT CODE LIST (Mode: Dán mã) ═══════ */}
-      {settings.runMode === 'code_paste' && codeListOpen && (
+      {/* ═══════ FLOATING 12-DIGIT CODE LIST ═══════ */}
+      {layout.codeListOpen && (
         <FloatingCodeList
           ref={codeListRef}
-          pos={settings.codeListPos}
+          pos={layout.codeListPos}
+          peerRefs={[fabRef, panelRef]}
+          snapEnabled={layout.snapEnabled}
           list1={codeQueue.list1}
           list2={codeQueue.list2}
+          initialBatch={codeQueue.initialBatch}
           repeatAfterCycle={settings.repeatAfterCycle}
           lastCopiedCode={lastCopiedCode}
-          disabled={isRecording || isBusy}
-          onPositionChange={(pos: Point2D) =>
-            updateSettings((prev) => ({ ...prev, codeListPos: pos }))
+          disabled={isRecording || isRunning}
+          onPositionChange={(codeListPos: Point2D) =>
+            updateLayout((prev) => ({ ...prev, codeListPos }))
           }
           onDraggingChange={handleDraggingChange}
+          onSnapGuidesChange={setSnapGuides}
           onList1Change={(list1) =>
-            syncCodeQueue({ list1, list2: codeQueue.list2 })
-          }
-          onMoveAllList2ToList1={() =>
             syncCodeQueue({
-              list1: [...codeQueue.list1, ...codeQueue.list2],
-              list2: [],
+              list1,
+              list2: codeQueue.list2,
+              initialBatch:
+                codeQueue.list2.length === 0
+                  ? [...list1]
+                  : codeQueue.initialBatch,
             })
           }
+          onStepBackOne={() => void handleStepBackOne()}
+          onResetFromSelected={(idx) => void handleResetFromSelected(idx)}
+          onResetFullBatch={() => void handleResetFullBatch()}
           onClearList1={() =>
-            syncCodeQueue({ list1: [], list2: codeQueue.list2 })
-          }
-          onClearList2={() =>
-            syncCodeQueue({ list1: codeQueue.list1, list2: [] })
+            syncCodeQueue({
+              list1: [],
+              list2: codeQueue.list2,
+              initialBatch:
+                codeQueue.list2.length === 0 ? [] : codeQueue.initialBatch,
+            })
           }
           onManualPasteNext={() => void handleManualPasteNext()}
           onToggleRepeat={(repeatAfterCycle) =>
             updateSettings((prev) => ({ ...prev, repeatAfterCycle }))
           }
-          onClose={() => setCodeListOpen(false)}
+          onClose={() =>
+            updateLayout((prev) => ({ ...prev, codeListOpen: false }))
+          }
         />
       )}
 
       {/* ═══════ MAIN MACRO & HOTKEY PANEL ═══════ */}
-      {settings.panelOpen && (
+      {layout.panelOpen && (
         <MacroPanel
           ref={panelRef}
+          pos={layout.panelPos}
+          collapsed={layout.panelCollapsed}
+          snapEnabled={layout.snapEnabled}
+          peerRefs={[fabRef, codeListRef]}
           steps={steps}
           runMode={settings.runMode}
           isRecording={isRecording}
@@ -708,8 +1044,24 @@ export default function App() {
           isWebPreview={!isDesktop}
           playbackInfo={playbackInfo}
           hotkeys={settings.hotkeys}
+          conflicts={hotkeyConflicts}
+          elevationStatus={elevationStatus}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
+          onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
+          onPositionChange={(panelPos: Point2D) =>
+            updateLayout((prev) => ({ ...prev, panelPos }))
+          }
+          onToggleCollapsed={() =>
+            updateLayout((prev) => ({
+              ...prev,
+              panelCollapsed: !prev.panelCollapsed,
+            }))
+          }
+          onToggleSnap={(snapEnabled) =>
+            updateLayout((prev) => ({ ...prev, snapEnabled }))
+          }
+          onSnapGuidesChange={setSnapGuides}
           onStartRecording={() => void handleStartRecording()}
           onStopRecording={() => void handleStopRecording()}
           onExecute={(exportSteps) => void handleExecute(exportSteps)}
@@ -717,16 +1069,19 @@ export default function App() {
           onStopPlayback={() => void handleStopPlayback()}
           onSave={(exportSteps) => void handleSave(exportSteps)}
           onLoad={() => void handleLoad()}
-          onAddPasteStep={handleAddPasteStep}
+          onInsertStep={handleInsertStep}
+          onDuplicateStep={handleDuplicateStep}
+          onReorderStep={handleReorderStep}
           onUpdateStep={handleUpdateStep}
           onRemoveStep={handleRemoveStep}
           onClearAll={handleClearAll}
           onHotkeysChange={(hotkeys: HotkeyBindings) =>
             updateSettings((prev) => ({ ...prev, hotkeys }))
           }
+          onCapturingKeyChange={handleCapturingKeyChange}
           onDraggingChange={handleDraggingChange}
           onClosePanel={() =>
-            updateSettings((prev) => ({ ...prev, panelOpen: false }))
+            updateLayout((prev) => ({ ...prev, panelOpen: false }))
           }
         />
       )}

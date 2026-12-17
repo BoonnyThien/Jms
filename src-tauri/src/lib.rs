@@ -1,75 +1,23 @@
 mod input;
 mod logger;
+mod platform;
+mod playback;
 mod storage;
 
-use input::ClickKind;
-use serde::{Deserialize, Serialize};
+use platform::ElevationStatus;
+use playback::{
+    cycle_queue_if_needed, spawn_playback_worker, CodeQueueUpdate, MacroStep, PlaybackCoordinator,
+    PlaybackDoneEvent, PlaybackStateEvent, PlaybackStatus,
+};
+use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage::{AppSettings, CodeQueueState};
+use storage::{AppSettings, CodeQueueState, LayoutConfig};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
-
-fn default_action() -> String {
-    "single_click".to_string()
-}
-
-fn default_delay() -> u64 {
-    500
-}
-
-fn default_press_duration() -> u64 {
-    60
-}
-
-/// A single step in a recorded or edited macro sequence.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MacroStep {
-    pub step: usize,
-    pub name: String,
-    #[serde(default = "default_action")]
-    pub action: String,
-    pub x: i32,
-    pub y: i32,
-    #[serde(default = "default_delay")]
-    pub delay: u64,
-    #[serde(default = "default_press_duration")]
-    pub press_duration: u64,
-}
-
-impl Default for MacroStep {
-    fn default() -> Self {
-        Self {
-            step: 0,
-            name: String::new(),
-            action: default_action(),
-            x: 0,
-            y: 0,
-            delay: default_delay(),
-            press_duration: default_press_duration(),
-        }
-    }
-}
-
-/// Playback progress payload emitted to the frontend.
-#[derive(Debug, Clone, Serialize)]
-pub struct PlaybackProgress {
-    pub current: usize,
-    pub total: usize,
-}
-
-/// Live code-queue update payload emitted during Code Paste mode.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CodeQueueUpdate {
-    pub list1: Vec<String>,
-    pub list2: Vec<String>,
-    pub active_code: Option<String>,
-}
 
 /// Cursor coordinates in logical viewport pixels relative to the overlay window.
 #[derive(Debug, Clone, Serialize)]
@@ -78,12 +26,10 @@ pub struct ViewportPoint {
     pub y: f64,
 }
 
-/// Shared runtime flags and queue state for recording and playback lifecycle.
+/// Shared runtime state for recording, playback coordinator, and code queue.
 pub struct AppState {
     is_recording: Arc<AtomicBool>,
-    is_playing: Arc<AtomicBool>,
-    is_paused: Arc<AtomicBool>,
-    stop_requested: Arc<AtomicBool>,
+    playback: Arc<PlaybackCoordinator>,
     code_queue: Arc<Mutex<CodeQueueState>>,
 }
 
@@ -91,9 +37,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             is_recording: Arc::new(AtomicBool::new(false)),
-            is_playing: Arc::new(AtomicBool::new(false)),
-            is_paused: Arc::new(AtomicBool::new(false)),
-            stop_requested: Arc::new(AtomicBool::new(false)),
+            playback: Arc::new(PlaybackCoordinator::default()),
             code_queue: Arc::new(Mutex::new(CodeQueueState::default())),
         }
     }
@@ -116,45 +60,16 @@ fn macros_directory(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(macros_dir)
 }
 
-fn wait_while_paused(stop_requested: &AtomicBool, is_paused: &AtomicBool) -> bool {
-    while is_paused.load(Ordering::SeqCst) {
-        if stop_requested.load(Ordering::SeqCst) {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    !stop_requested.load(Ordering::SeqCst)
-}
-
-fn sleep_interruptible(
-    total_ms: u64,
-    stop_requested: &AtomicBool,
-    is_paused: &AtomicBool,
-) -> bool {
-    let slice = Duration::from_millis(20);
-    let mut remaining = Duration::from_millis(total_ms);
-
-    while !remaining.is_zero() {
-        if stop_requested.load(Ordering::SeqCst) {
-            return false;
-        }
-        if !wait_while_paused(stop_requested, is_paused) {
-            return false;
-        }
-        let step = remaining.min(slice);
-        std::thread::sleep(step);
-        remaining = remaining.saturating_sub(step);
-    }
-
-    !stop_requested.load(Ordering::SeqCst)
-}
-
-fn cycle_queue_if_needed(queue: &mut CodeQueueState) -> bool {
-    if queue.list1.is_empty() && !queue.list2.is_empty() {
-        queue.list1 = std::mem::take(&mut queue.list2);
-        return true;
-    }
-    false
+fn emit_queue_snapshot(app: &AppHandle, queue: &CodeQueueState, active_code: Option<String>) {
+    let _ = app.emit(
+        "code-queue-updated",
+        CodeQueueUpdate {
+            list1: queue.list1.clone(),
+            list2: queue.list2.clone(),
+            initial_batch: queue.initial_batch.clone(),
+            active_code,
+        },
+    );
 }
 
 /// Toggle cursor click-through for the overlay window.
@@ -191,6 +106,21 @@ fn get_log_file_path(app: AppHandle) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// Report OS platform and whether process has Windows Administrator privileges.
+#[tauri::command]
+fn get_elevation_status() -> ElevationStatus {
+    platform::get_elevation_status()
+}
+
+/// Prompt Windows UAC to relaunch the application with Administrator privileges.
+#[tauri::command]
+fn relaunch_as_admin(app: AppHandle) -> Result<(), String> {
+    logger::append_log(&app, "INFO", "User requested relaunch as Administrator");
+    platform::relaunch_as_admin()?;
+    app.exit(0);
+    Ok(())
+}
+
 /// Load persisted application settings from `app_data_dir()/settings.json`.
 #[tauri::command]
 fn load_app_settings(app: AppHandle) -> Result<AppSettings, String> {
@@ -203,7 +133,19 @@ fn save_app_settings(app: AppHandle, settings: AppSettings) -> Result<(), String
     storage::save_settings(&app, &settings)
 }
 
-/// Load persisted List 1 / List 2 code queue from `app_data_dir()/code_queue.json`.
+/// Load persisted floating layout, toolbar order, visibility, and snap settings.
+#[tauri::command]
+fn load_layout_config(app: AppHandle) -> Result<LayoutConfig, String> {
+    storage::load_layout(&app)
+}
+
+/// Persist floating layout configuration into `app_data_dir()/layout.json`.
+#[tauri::command]
+fn save_layout_config(app: AppHandle, layout: LayoutConfig) -> Result<(), String> {
+    storage::save_layout(&app, &layout)
+}
+
+/// Load persisted List 1 / List 2 code queue and `initialBatch` snapshot.
 #[tauri::command]
 fn load_code_queue_state(
     app: AppHandle,
@@ -216,17 +158,100 @@ fn load_code_queue_state(
     Ok(queue)
 }
 
-/// Persist List 1 / List 2 code queue into `app_data_dir()/code_queue.json`.
+/// Persist List 1 / List 2 code queue and `initialBatch` snapshot.
 #[tauri::command]
 fn save_code_queue_state(
     app: AppHandle,
     state: State<'_, AppState>,
     queue: CodeQueueState,
 ) -> Result<(), String> {
+    if state.playback.status() == PlaybackStatus::Running {
+        return Err("Không thể chỉnh sửa trực tiếp List mã khi macro đang chạy.".to_string());
+    }
     if let Ok(mut guard) = state.code_queue.lock() {
         *guard = queue.clone();
     }
     storage::save_code_queue(&app, &queue)
+}
+
+/// Move the last processed code from List 2 back to the head of List 1 ("Lùi 1 mã").
+#[tauri::command]
+fn queue_step_back_one(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CodeQueueState, String> {
+    if state.playback.status() == PlaybackStatus::Running {
+        return Err("Hãy Tạm dừng hoặc Dừng trước khi lùi mã.".to_string());
+    }
+    let snapshot = {
+        let mut guard = state
+            .code_queue
+            .lock()
+            .map_err(|_| "Code queue lock poisoned".to_string())?;
+        if !storage::step_back_one_code(&mut guard) {
+            return Ok(guard.clone());
+        }
+        guard.clone()
+    };
+    storage::save_code_queue(&app, &snapshot)?;
+    emit_queue_snapshot(&app, &snapshot, None);
+    logger::append_log(&app, "INFO", "Queue step back 1 code from List 2 to List 1");
+    Ok(snapshot)
+}
+
+/// Move codes from `selected_index` to end of List 2 back to head of List 1 ("Đặt lại từ mã đã chọn").
+#[tauri::command]
+fn queue_reset_from_index(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    selected_index: usize,
+) -> Result<CodeQueueState, String> {
+    if state.playback.status() == PlaybackStatus::Running {
+        return Err("Hãy Tạm dừng hoặc Dừng trước khi đặt lại mốc mã.".to_string());
+    }
+    let snapshot = {
+        let mut guard = state
+            .code_queue
+            .lock()
+            .map_err(|_| "Code queue lock poisoned".to_string())?;
+        storage::reset_from_list2_index(&mut guard, selected_index)?;
+        guard.clone()
+    };
+    storage::save_code_queue(&app, &snapshot)?;
+    emit_queue_snapshot(&app, &snapshot, None);
+    logger::append_log(
+        &app,
+        "INFO",
+        &format!("Queue reset from List 2 index {selected_index}"),
+    );
+    Ok(snapshot)
+}
+
+/// Restore the entire batch back to List 1 and clear List 2 ("Reset toàn bộ lô").
+#[tauri::command]
+fn queue_reset_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CodeQueueState, String> {
+    if state.playback.status() == PlaybackStatus::Running {
+        return Err("Hãy Tạm dừng hoặc Dừng trước khi reset toàn bộ lô.".to_string());
+    }
+    let snapshot = {
+        let mut guard = state
+            .code_queue
+            .lock()
+            .map_err(|_| "Code queue lock poisoned".to_string())?;
+        storage::reset_full_batch(&mut guard);
+        guard.clone()
+    };
+    storage::save_code_queue(&app, &snapshot)?;
+    emit_queue_snapshot(&app, &snapshot, None);
+    logger::append_log(
+        &app,
+        "INFO",
+        &format!("Queue full batch reset ({} codes restored)", snapshot.list1.len()),
+    );
+    Ok(snapshot)
 }
 
 /// Enable recording mode and allow the overlay to capture global clicks.
@@ -236,7 +261,7 @@ fn start_recording(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
-    if state.is_playing.load(Ordering::SeqCst) {
+    if state.playback.status() != PlaybackStatus::Idle {
         return Ok(false);
     }
     state.is_recording.store(true, Ordering::SeqCst);
@@ -303,32 +328,35 @@ async fn record_click(
     logger::append_log(&app, "INFO", &format!("Recorded click at ({x}, {y})"));
 
     Ok(Some(MacroStep {
-        step: 0,
-        name: String::new(),
-        action: default_action(),
         x,
         y,
-        delay: 500,
-        press_duration: 60,
+        ..MacroStep::default()
     }))
 }
 
-/// Pop the next code from List 1, copy to OS clipboard, optionally paste via Ctrl+V,
-/// move it to List 2, and cycle List 2 back to List 1 when List 1 empties.
+/// Pop the next code from List 1, copy or type/paste using the chosen mode,
+/// optionally press `after_paste_key`, and move the code to List 2.
 #[tauri::command]
 async fn paste_next_from_queue(
     app: AppHandle,
     state: State<'_, AppState>,
     send_ctrl_v: bool,
+    paste_mode: Option<String>,
+    after_paste_key: Option<String>,
 ) -> Result<CodeQueueUpdate, String> {
+    if state.playback.status() == PlaybackStatus::Running {
+        return Err("Không thể dán thủ công khi macro đang chạy.".to_string());
+    }
+
     let popped_code: Option<String>;
-    let snapshot: CodeQueueState;
+    let pre_snapshot: CodeQueueState;
 
     {
         let mut guard = state
             .code_queue
             .lock()
             .map_err(|_| "Code queue lock poisoned".to_string())?;
+        storage::snapshot_initial_batch(&mut guard, true);
         if guard.list1.is_empty() {
             cycle_queue_if_needed(&mut guard);
         }
@@ -343,46 +371,71 @@ async fn paste_next_from_queue(
                 cycle_queue_if_needed(&mut guard);
             }
         }
-        snapshot = guard.clone();
+        pre_snapshot = guard.clone();
     }
 
     let Some(code) = popped_code else {
         return Ok(CodeQueueUpdate {
-            list1: snapshot.list1,
-            list2: snapshot.list2,
+            list1: pre_snapshot.list1,
+            list2: pre_snapshot.list2,
+            initial_batch: pre_snapshot.initial_batch,
             active_code: None,
         });
     };
 
-    app.clipboard()
-        .write_text(code.clone())
-        .map_err(|err| format!("Failed to write clipboard: {err}"))?;
+    let mode = paste_mode.unwrap_or_else(|| "ctrl_v_safe".to_string());
+    let after_key = after_paste_key.unwrap_or_else(|| "None".to_string());
+
+    if !send_ctrl_v || mode != "type_text" {
+        app.clipboard()
+            .write_text(code.clone())
+            .map_err(|err| format!("Failed to write clipboard: {err}"))?;
+    }
 
     if send_ctrl_v {
-        tauri::async_runtime::spawn_blocking(|| {
-            std::thread::sleep(Duration::from_millis(40));
-            input::send_paste_shortcut()
+        let code_for_type = code.clone();
+        let mode_clone = mode.clone();
+        let after_key_clone = after_key.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let mut never_cancel = |ms: u64| -> bool {
+                if ms > 0 {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                true
+            };
+
+            if mode_clone == "type_text" {
+                let _ = input::type_text_interruptible(&code_for_type, &mut never_cancel)?;
+            } else {
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = input::send_paste_ctrl_v_safe(&mut never_cancel)?;
+            }
+
+            if !input::is_none_key_combo(&after_key_clone) {
+                std::thread::sleep(Duration::from_millis(40));
+                let _ = input::send_key_combo(&after_key_clone, 40, &mut never_cancel)?;
+            }
+            Ok(())
         })
         .await
         .map_err(|err| format!("Paste task failed: {err}"))??;
     }
 
-    let _ = storage::save_code_queue(&app, &snapshot);
+    let _ = storage::save_code_queue(&app, &pre_snapshot);
     logger::append_log(
         &app,
         "INFO",
         &format!(
-            "Manual copy{} code {} (List1: {}, List2: {})",
-            if send_ctrl_v { "+paste" } else { "" },
-            code,
-            snapshot.list1.len(),
-            snapshot.list2.len()
+            "Manual paste ({mode}) code {code} (List1: {}, List2: {})",
+            pre_snapshot.list1.len(),
+            pre_snapshot.list2.len()
         ),
     );
 
     Ok(CodeQueueUpdate {
-        list1: snapshot.list1,
-        list2: snapshot.list2,
+        list1: pre_snapshot.list1,
+        list2: pre_snapshot.list2,
+        initial_batch: pre_snapshot.initial_batch,
         active_code: Some(code),
     })
 }
@@ -398,243 +451,90 @@ fn execute_sequence(
     code_queue: CodeQueueState,
     repeat_after_cycle: bool,
 ) -> Result<bool, String> {
-    if sequence.is_empty() || state.is_recording.load(Ordering::SeqCst) {
-        return Ok(false);
-    }
-
-    if state
-        .is_playing
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Ok(false);
-    }
-
-    state.stop_requested.store(false, Ordering::SeqCst);
-    state.is_paused.store(false, Ordering::SeqCst);
-
-    if let Ok(mut guard) = state.code_queue.lock() {
-        *guard = code_queue;
-    }
-
-    if let Err(err) = set_window_click_through(&window, true) {
-        state.is_playing.store(false, Ordering::SeqCst);
-        return Err(err);
-    }
-
-    let is_playing = Arc::clone(&state.is_playing);
-    let is_paused = Arc::clone(&state.is_paused);
-    let stop_requested = Arc::clone(&state.stop_requested);
-    let shared_queue = Arc::clone(&state.code_queue);
-    let total = sequence.len();
-    let is_code_mode = run_mode == "code_paste";
-
-    logger::append_log(
-        &app,
-        "INFO",
-        &format!("Playback started (mode={run_mode}, steps={total})"),
-    );
-    let _ = app.emit("playback-state", "running");
-
-    std::thread::spawn(move || {
-        'cycle: loop {
-            if stop_requested.load(Ordering::SeqCst) {
-                break;
-            }
-
-            let mut consumed_code_in_pass = false;
-
-            for (idx, step) in sequence.iter().enumerate() {
-                if stop_requested.load(Ordering::SeqCst) {
-                    break 'cycle;
-                }
-                if !wait_while_paused(&stop_requested, &is_paused) {
-                    break 'cycle;
-                }
-
-                let _ = app.emit(
-                    "playback-step",
-                    PlaybackProgress {
-                        current: idx + 1,
-                        total,
-                    },
-                );
-
-                if idx > 0 && !sleep_interruptible(step.delay, &stop_requested, &is_paused) {
-                    break 'cycle;
-                }
-
-                if stop_requested.load(Ordering::SeqCst) {
-                    break 'cycle;
-                }
-
-                match step.action.as_str() {
-                    "pause_macro" => {
-                        is_paused.store(true, Ordering::SeqCst);
-                        let _ = app.emit("playback-state", "paused");
-                        logger::append_log(
-                            &app,
-                            "INFO",
-                            &format!("Playback paused at step {}", idx + 1),
-                        );
-                        if !wait_while_paused(&stop_requested, &is_paused) {
-                            break 'cycle;
-                        }
-                        let _ = app.emit("playback-state", "running");
-                    }
-                    "paste_next_code" => {
-                        if !is_code_mode {
-                            continue;
-                        }
-
-                        let next_code = match shared_queue.lock() {
-                            Ok(mut guard) => {
-                                if guard.list1.is_empty() {
-                                    None
-                                } else {
-                                    Some(guard.list1.remove(0))
-                                }
-                            }
-                            Err(_) => None,
-                        };
-
-                        let Some(code) = next_code else {
-                            break;
-                        };
-
-                        if let Err(err) = app.clipboard().write_text(code.clone()) {
-                            let err_msg = err.to_string();
-                            logger::append_log(
-                                &app,
-                                "ERROR",
-                                &format!("Clipboard write failed at step {}: {err_msg}", idx + 1),
-                            );
-                            let _ = app.emit("playback-error", err_msg);
-                            break 'cycle;
-                        }
-
-                        if !sleep_interruptible(40, &stop_requested, &is_paused) {
-                            break 'cycle;
-                        }
-
-                        if let Err(err) = input::send_paste_shortcut() {
-                            logger::append_log(
-                                &app,
-                                "ERROR",
-                                &format!("Ctrl+V paste failed at step {}: {err}", idx + 1),
-                            );
-                            let _ = app.emit("playback-error", err);
-                            break 'cycle;
-                        }
-
-                        consumed_code_in_pass = true;
-
-                        if let Ok(mut guard) = shared_queue.lock() {
-                            guard.list2.push(code.clone());
-                            let _ = storage::save_code_queue(&app, &guard);
-                            let _ = app.emit(
-                                "code-queue-updated",
-                                CodeQueueUpdate {
-                                    list1: guard.list1.clone(),
-                                    list2: guard.list2.clone(),
-                                    active_code: Some(code),
-                                },
-                            );
-                        }
-                    }
-                    other_action => {
-                        let kind = ClickKind::from_action(other_action);
-                        if let Err(err) =
-                            input::perform_click(step.x, step.y, kind, step.press_duration)
-                        {
-                            logger::append_log(
-                                &app,
-                                "ERROR",
-                                &format!("Playback click failed at step {}: {err}", idx + 1),
-                            );
-                            let _ = app.emit("playback-error", err);
-                            break 'cycle;
-                        }
-                    }
-                }
-            }
-
-            if !is_code_mode {
-                break;
-            }
-
-            let mut should_continue = false;
-            if let Ok(mut guard) = shared_queue.lock() {
-                if !guard.list1.is_empty() && consumed_code_in_pass {
-                    should_continue = true;
-                } else if cycle_queue_if_needed(&mut guard) {
-                    let count = guard.list1.len();
-                    let _ = storage::save_code_queue(&app, &guard);
-                    let _ = app.emit(
-                        "code-queue-updated",
-                        CodeQueueUpdate {
-                            list1: guard.list1.clone(),
-                            list2: guard.list2.clone(),
-                            active_code: None,
-                        },
-                    );
-                    logger::append_log(
-                        &app,
-                        "INFO",
-                        &format!("Code cycle completed: moved {count} codes from List 2 to List 1"),
-                    );
-                    should_continue = repeat_after_cycle && consumed_code_in_pass;
-                }
-            }
-
-            if !should_continue || !sleep_interruptible(250, &stop_requested, &is_paused) {
-                break;
-            }
-        }
-
-        is_playing.store(false, Ordering::SeqCst);
-        is_paused.store(false, Ordering::SeqCst);
-        stop_requested.store(false, Ordering::SeqCst);
-        let _ = set_window_click_through(&window, true);
-        logger::append_log(&app, "INFO", "Playback finished");
-        let _ = app.emit("playback-state", "idle");
-        let _ = app.emit("playback-done", ());
-    });
-
-    Ok(true)
+    spawn_playback_worker(
+        app,
+        window,
+        Arc::clone(&state.playback),
+        Arc::clone(&state.code_queue),
+        Arc::clone(&state.is_recording),
+        sequence,
+        run_mode,
+        code_queue,
+        repeat_after_cycle,
+    )
 }
 
 /// Pause the running playback worker.
 #[tauri::command]
 fn pause_playback(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
-    if !state.is_playing.load(Ordering::SeqCst) {
+    let Some(run_id) = state.playback.pause_run() else {
         return Ok(false);
-    }
-    state.is_paused.store(true, Ordering::SeqCst);
-    let _ = app.emit("playback-state", "paused");
-    logger::append_log(&app, "INFO", "Playback paused by user");
+    };
+    let _ = app.emit(
+        "playback-state",
+        PlaybackStateEvent {
+            status: PlaybackStatus::Paused,
+            run_id,
+        },
+    );
+    logger::append_log(&app, "INFO", &format!("Playback paused by user (runId={run_id})"));
     Ok(true)
 }
 
-/// Resume a paused playback worker.
+/// Resume a paused playback worker, optionally applying edits made while paused.
 #[tauri::command]
-fn resume_playback(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
-    if !state.is_playing.load(Ordering::SeqCst) {
-        return Ok(false);
+fn resume_playback(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    updated_sequence: Option<Vec<MacroStep>>,
+    updated_queue: Option<CodeQueueState>,
+    updated_repeat: Option<bool>,
+) -> Result<bool, String> {
+    if let Some(queue) = updated_queue {
+        if let Ok(mut guard) = state.code_queue.lock() {
+            *guard = queue.clone();
+            let _ = storage::save_code_queue(&app, &guard);
+        }
     }
-    state.is_paused.store(false, Ordering::SeqCst);
-    let _ = app.emit("playback-state", "running");
-    logger::append_log(&app, "INFO", "Playback resumed by user");
+    let Some(run_id) = state.playback.resume_run(updated_sequence, updated_repeat) else {
+        return Ok(false);
+    };
+    let _ = app.emit(
+        "playback-state",
+        PlaybackStateEvent {
+            status: PlaybackStatus::Running,
+            run_id,
+        },
+    );
+    logger::append_log(&app, "INFO", &format!("Playback resumed by user (runId={run_id})"));
     Ok(true)
 }
 
-/// Signal the running playback worker to stop.
+/// Immediately stop the active playback worker and release modifier keys.
 #[tauri::command]
-fn stop_playback(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
-    state.is_paused.store(false, Ordering::SeqCst);
-    state.stop_requested.store(true, Ordering::SeqCst);
-    logger::append_log(&app, "INFO", "Playback stop requested");
-    Ok(true)
+fn stop_playback(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let (was_active, old_run_id) = state.playback.stop_run();
+    input::release_all_modifiers();
+    let _ = set_window_click_through(&window, true);
+    if was_active {
+        let _ = app.emit(
+            "playback-state",
+            PlaybackStateEvent {
+                status: PlaybackStatus::Idle,
+                run_id: old_run_id,
+            },
+        );
+        let _ = app.emit(
+            "playback-done",
+            PlaybackDoneEvent { run_id: old_run_id },
+        );
+        logger::append_log(&app, "INFO", &format!("Playback stopped immediately (runId={old_run_id})"));
+    }
+    Ok(was_active)
 }
 
 /// Prompt the user to save a macro sequence as formatted JSON.
@@ -731,10 +631,17 @@ pub fn run() {
             set_click_through,
             get_cursor_viewport_pos,
             get_log_file_path,
+            get_elevation_status,
+            relaunch_as_admin,
             load_app_settings,
             save_app_settings,
+            load_layout_config,
+            save_layout_config,
             load_code_queue_state,
             save_code_queue_state,
+            queue_step_back_one,
+            queue_reset_from_index,
+            queue_reset_batch,
             start_recording,
             stop_recording,
             record_click,

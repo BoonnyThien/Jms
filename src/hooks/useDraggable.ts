@@ -26,7 +26,7 @@ export function useDraggable({
   }, [initialPos.x, initialPos.y]);
 
   useEffect(() => {
-    const handleMouseMove = (event: MouseEvent) => {
+    const handlePointerMove = (event: PointerEvent) => {
       if (!draggingRef.current) return;
       const dx = event.clientX - startCursorRef.current.x;
       const dy = event.clientY - startCursorRef.current.y;
@@ -42,7 +42,7 @@ export function useDraggable({
       setPos(nextPos);
     };
 
-    const handleMouseUp = () => {
+    const finishDrag = () => {
       if (!draggingRef.current) return;
       draggingRef.current = false;
       onDraggingChange?.(false);
@@ -51,16 +51,18 @@ export function useDraggable({
       }
     };
 
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
 
     return () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
     };
   }, [onDraggingChange, onPositionChange]);
 
-  const startDrag = (event: React.MouseEvent<HTMLElement>) => {
+  const startDrag = (event: React.MouseEvent<HTMLElement> | React.PointerEvent<HTMLElement>) => {
     if (event.button !== 0) return;
     draggingRef.current = true;
     movedDistanceRef.current = 0;

@@ -3,11 +3,18 @@ export type StepAction =
   | 'double_click'
   | 'right_click'
   | 'pause_macro'
-  | 'paste_next_code';
+  | 'paste_next_code'
+  | 'key_press';
+
+export type PasteMode = 'ctrl_v_safe' | 'type_text';
 
 export type RunMode = 'click' | 'code_paste';
 
 export type PlaybackStatus = 'idle' | 'running' | 'paused';
+
+export type FabOrientation = 'horizontal' | 'vertical';
+
+export type ToolbarButtonId = 'mode' | 'play' | 'record' | 'list' | 'reset';
 
 export interface MacroStepPayload {
   step: number;
@@ -17,6 +24,9 @@ export interface MacroStepPayload {
   y: number;
   delay: number;
   press_duration: number;
+  keyCombo: string;
+  pasteMode: PasteMode;
+  afterPasteKey: string;
 }
 
 export interface EditableStep {
@@ -27,11 +37,29 @@ export interface EditableStep {
   y: number;
   delay: number;
   press_duration: number;
+  keyCombo: string;
+  pasteMode: PasteMode;
+  afterPasteKey: string;
 }
 
 export interface PlaybackInfo {
   current: number;
   total: number;
+  runId?: number;
+}
+
+export interface PlaybackStateEvent {
+  status: PlaybackStatus;
+  runId: number;
+}
+
+export interface PlaybackDoneEvent {
+  runId: number;
+}
+
+export interface PlaybackErrorEvent {
+  message: string;
+  runId: number;
 }
 
 export interface ViewportPoint {
@@ -62,11 +90,45 @@ export interface AppSettings {
   hotkeys: HotkeyBindings;
 }
 
+export interface LayoutConfig {
+  fabPos: Point2D;
+  fabCompact: boolean;
+  fabOrientation: FabOrientation;
+  toolbarOrder: ToolbarButtonId[];
+  hiddenButtons: ToolbarButtonId[];
+  panelPos: Point2D;
+  panelOpen: boolean;
+  panelCollapsed: boolean;
+  codeListPos: Point2D;
+  codeListOpen: boolean;
+  snapEnabled: boolean;
+}
+
 export interface CodeQueueState {
   list1: string[];
   list2: string[];
+  initialBatch: string[];
 }
 
 export interface CodeQueueUpdate extends CodeQueueState {
   activeCode: string | null;
+}
+
+export interface ElevationStatus {
+  supported: boolean;
+  isElevated: boolean;
+  os: string;
+}
+
+export interface HotkeyConflict {
+  hotkeyField: keyof HotkeyBindings;
+  hotkey: string;
+  stepIndex: number;
+  stepLabel: string;
+  reason: string;
+}
+
+export interface SnapGuideLines {
+  verticalX: number | null;
+  horizontalY: number | null;
 }

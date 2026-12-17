@@ -1,27 +1,45 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { appDataDir, join, resolve } from '@tauri-apps/api/path';
 import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import {
   register as registerShortcut,
   unregister as unregisterShortcut,
 } from '@tauri-apps/plugin-global-shortcut';
+import { platform as getOsPlatform } from '@tauri-apps/plugin-os';
 import type {
   AppSettings,
   CodeQueueState,
   CodeQueueUpdate,
+  ElevationStatus,
+  LayoutConfig,
   MacroStepPayload,
+  PasteMode,
+  PlaybackDoneEvent,
+  PlaybackErrorEvent,
   PlaybackInfo,
+  PlaybackStateEvent,
   PlaybackStatus,
   RunMode,
+  ToolbarButtonId,
   ViewportPoint,
 } from '../types/macro';
+import { isNoneKeyCombo } from '../utils/hotkeys';
+
+export const DEFAULT_TOOLBAR_ORDER: ToolbarButtonId[] = [
+  'mode',
+  'play',
+  'record',
+  'list',
+  'reset',
+];
 
 export const DEFAULT_SETTINGS: AppSettings = {
   runMode: 'click',
   fabCompact: false,
   fabPos: { x: 16, y: 16 },
   panelOpen: true,
-  codeListPos: { x: 452, y: 76 },
+  codeListPos: { x: 552, y: 76 },
   repeatAfterCycle: false,
   hotkeys: {
     playPause: 'F8',
@@ -32,51 +50,145 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
 };
 
+export const DEFAULT_LAYOUT: LayoutConfig = {
+  fabPos: { x: 16, y: 16 },
+  fabCompact: false,
+  fabOrientation: 'horizontal',
+  toolbarOrder: [...DEFAULT_TOOLBAR_ORDER],
+  hiddenButtons: [],
+  panelPos: { x: 16, y: 76 },
+  panelOpen: true,
+  panelCollapsed: false,
+  codeListPos: { x: 552, y: 76 },
+  codeListOpen: false,
+  snapEnabled: true,
+};
+
 const WEB_SETTINGS_KEY = 'jms-web-preview-settings';
+const WEB_LAYOUT_KEY = 'jms-web-preview-layout';
 const WEB_QUEUE_KEY = 'jms-web-preview-queue';
 const WEB_MACRO_KEY = 'jms-web-preview-macro';
 
 interface PlaybackHandlers {
   onStep: (info: PlaybackInfo) => void;
-  onState: (status: PlaybackStatus) => void;
+  onState: (event: PlaybackStateEvent) => void;
   onQueueUpdate: (update: CodeQueueUpdate) => void;
-  onDone: () => void;
-  onError: (message: string) => void;
+  onDone: (event: PlaybackDoneEvent) => void;
+  onError: (event: PlaybackErrorEvent) => void;
 }
 
 const webListeners = new Set<PlaybackHandlers>();
 let webRecording = false;
-let webPlaying = false;
-let webPaused = false;
-let webStopRequested = false;
-let webQueue: CodeQueueState = { list1: [], list2: [] };
+let webStatus: PlaybackStatus = 'idle';
+let webActiveRunId = 0;
+let webAbortController: AbortController | null = null;
+let webPauseWaiters: Array<() => void> = [];
+let webSequence: MacroStepPayload[] = [];
+let webRepeatAfterCycle = false;
+let webQueue: CodeQueueState = { list1: [], list2: [], initialBatch: [] };
 
 export function isDesktopRuntime(): boolean {
   return isTauri();
 }
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
-async function waitWebPauseOrStop(): Promise<boolean> {
-  while (webPaused) {
-    if (webStopRequested) return false;
-    await sleepMs(40);
+export async function getRuntimePlatform(): Promise<string> {
+  if (!isTauri()) return 'web';
+  try {
+    return getOsPlatform();
+  } catch {
+    return 'unknown';
   }
-  return !webStopRequested;
 }
 
-async function sleepWebInterruptible(ms: number): Promise<boolean> {
+export async function getLayoutStoragePath(): Promise<string> {
+  if (!isTauri()) return `localStorage://${WEB_LAYOUT_KEY}`;
+  const baseDir = await appDataDir();
+  const joined = await join(baseDir, 'layout.json');
+  return resolve(joined);
+}
+
+function wakeWebPauseWaiters(): void {
+  const waiters = webPauseWaiters;
+  webPauseWaiters = [];
+  waiters.forEach((resolve) => resolve());
+}
+
+function sleepWebAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve(false);
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(!signal.aborted);
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function waitWebIfPaused(
+  signal: AbortSignal,
+  runId: number,
+): Promise<boolean> {
+  while (webStatus === 'paused') {
+    if (signal.aborted || webActiveRunId !== runId) return false;
+    await new Promise<void>((resolve) => {
+      const onAbort = () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      webPauseWaiters.push(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      });
+    });
+  }
+  return !signal.aborted && webActiveRunId === runId;
+}
+
+async function sleepWebInterruptible(
+  ms: number,
+  signal: AbortSignal,
+  runId: number,
+): Promise<boolean> {
   let remaining = Math.max(0, ms);
   while (remaining > 0) {
-    if (webStopRequested) return false;
-    if (!(await waitWebPauseOrStop())) return false;
-    const slice = Math.min(20, remaining);
-    await sleepMs(slice);
-    remaining -= slice;
+    if (!(await waitWebIfPaused(signal, runId))) return false;
+    const slice = Math.min(200, remaining);
+    const started = performance.now();
+    const ok = await sleepWebAbortable(slice, signal);
+    if (!ok || webActiveRunId !== runId) return false;
+    if (webStatus !== 'paused') {
+      remaining -= performance.now() - started;
+    }
   }
-  return !webStopRequested;
+  return waitWebIfPaused(signal, runId);
+}
+
+function snapshotWebInitialBatch(
+  queue: CodeQueueState,
+  forceWhenList2Empty: boolean,
+): CodeQueueState {
+  const next: CodeQueueState = {
+    list1: [...queue.list1],
+    list2: [...queue.list2],
+    initialBatch: [...queue.initialBatch],
+  };
+  if (forceWhenList2Empty && next.list2.length === 0 && next.list1.length > 0) {
+    next.initialBatch = [...next.list1];
+  } else if (
+    next.initialBatch.length === 0 &&
+    (next.list1.length > 0 || next.list2.length > 0)
+  ) {
+    next.initialBatch = [...next.list2, ...next.list1];
+  }
+  return next;
 }
 
 function cycleWebQueueIfNeeded(queue: CodeQueueState): boolean {
@@ -96,6 +208,37 @@ function saveWebQueueToStorage(queue: CodeQueueState): void {
   }
 }
 
+function normalizeLayoutConfig(raw?: Partial<LayoutConfig>): LayoutConfig {
+  const validButtons = DEFAULT_TOOLBAR_ORDER;
+  const order = Array.isArray(raw?.toolbarOrder)
+    ? raw.toolbarOrder.filter((id): id is ToolbarButtonId =>
+        validButtons.includes(id),
+      )
+    : [];
+  for (const id of validButtons) {
+    if (!order.includes(id)) order.push(id);
+  }
+
+  const hidden = Array.isArray(raw?.hiddenButtons)
+    ? raw.hiddenButtons.filter((id): id is ToolbarButtonId =>
+        validButtons.includes(id),
+      )
+    : [];
+
+  return {
+    ...DEFAULT_LAYOUT,
+    ...(raw ?? {}),
+    fabPos: raw?.fabPos ?? DEFAULT_LAYOUT.fabPos,
+    panelPos: raw?.panelPos ?? DEFAULT_LAYOUT.panelPos,
+    codeListPos: raw?.codeListPos ?? DEFAULT_LAYOUT.codeListPos,
+    fabOrientation:
+      raw?.fabOrientation === 'vertical' ? 'vertical' : 'horizontal',
+    toolbarOrder: order,
+    hiddenButtons: hidden,
+    snapEnabled: raw?.snapEnabled ?? true,
+  };
+}
+
 export async function subscribePlaybackEvents(
   handlers: PlaybackHandlers,
 ): Promise<() => void> {
@@ -110,20 +253,35 @@ export async function subscribePlaybackEvents(
     'playback-step',
     (event) => handlers.onStep(event.payload),
   );
-  const unlistenState: UnlistenFn = await listen<PlaybackStatus>(
+  const unlistenState: UnlistenFn = await listen<PlaybackStateEvent | PlaybackStatus>(
     'playback-state',
-    (event) => handlers.onState(event.payload),
+    (event) => {
+      const payload = event.payload;
+      if (typeof payload === 'string') {
+        handlers.onState({ status: payload, runId: 0 });
+      } else {
+        handlers.onState(payload);
+      }
+    },
   );
   const unlistenQueue: UnlistenFn = await listen<CodeQueueUpdate>(
     'code-queue-updated',
     (event) => handlers.onQueueUpdate(event.payload),
   );
-  const unlistenDone: UnlistenFn = await listen('playback-done', () =>
-    handlers.onDone(),
+  const unlistenDone: UnlistenFn = await listen<PlaybackDoneEvent | undefined>(
+    'playback-done',
+    (event) => handlers.onDone(event.payload ?? { runId: 0 }),
   );
-  const unlistenError: UnlistenFn = await listen<string>(
+  const unlistenError: UnlistenFn = await listen<PlaybackErrorEvent | string>(
     'playback-error',
-    (event) => handlers.onError(event.payload),
+    (event) => {
+      const payload = event.payload;
+      if (typeof payload === 'string') {
+        handlers.onError({ message: payload, runId: 0 });
+      } else {
+        handlers.onError(payload);
+      }
+    },
   );
 
   return () => {
@@ -143,6 +301,18 @@ export async function setClickThrough(ignore: boolean): Promise<void> {
 export async function getCursorViewportPos(): Promise<ViewportPoint> {
   if (!isTauri()) return { x: 0, y: 0 };
   return invoke<ViewportPoint>('get_cursor_viewport_pos');
+}
+
+export async function getElevationStatus(): Promise<ElevationStatus> {
+  if (!isTauri()) {
+    return { supported: false, isElevated: false, os: 'web' };
+  }
+  return invoke<ElevationStatus>('get_elevation_status');
+}
+
+export async function relaunchAsAdmin(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('relaunch_as_admin');
 }
 
 export async function loadAppSettings(): Promise<AppSettings> {
@@ -178,36 +348,160 @@ export async function saveAppSettings(settings: AppSettings): Promise<void> {
   await invoke('save_app_settings', { settings });
 }
 
+export async function loadLayoutConfig(): Promise<LayoutConfig> {
+  if (!isTauri()) {
+    try {
+      const raw = window.localStorage.getItem(WEB_LAYOUT_KEY);
+      if (!raw) return DEFAULT_LAYOUT;
+      const parsed = JSON.parse(raw) as Partial<LayoutConfig>;
+      return normalizeLayoutConfig(parsed);
+    } catch {
+      return DEFAULT_LAYOUT;
+    }
+  }
+  const loaded = await invoke<Partial<LayoutConfig>>('load_layout_config');
+  return normalizeLayoutConfig(loaded);
+}
+
+export async function saveLayoutConfig(layout: LayoutConfig): Promise<void> {
+  const normalized = normalizeLayoutConfig(layout);
+  if (!isTauri()) {
+    try {
+      window.localStorage.setItem(WEB_LAYOUT_KEY, JSON.stringify(normalized));
+    } catch {
+      // Ignore storage errors
+    }
+    return;
+  }
+  await invoke('save_layout_config', { layout: normalized });
+}
+
 export async function loadCodeQueueState(): Promise<CodeQueueState> {
   if (!isTauri()) {
     try {
       const raw = window.localStorage.getItem(WEB_QUEUE_KEY);
-      if (!raw) return { list1: [], list2: [] };
+      if (!raw) return { list1: [], list2: [], initialBatch: [] };
       const parsed = JSON.parse(raw) as Partial<CodeQueueState>;
       webQueue = {
         list1: Array.isArray(parsed.list1) ? parsed.list1 : [],
         list2: Array.isArray(parsed.list2) ? parsed.list2 : [],
+        initialBatch: Array.isArray(parsed.initialBatch)
+          ? parsed.initialBatch
+          : [],
       };
       return webQueue;
     } catch {
-      return { list1: [], list2: [] };
+      return { list1: [], list2: [], initialBatch: [] };
     }
   }
-  return invoke<CodeQueueState>('load_code_queue_state');
+  const loaded = await invoke<Partial<CodeQueueState>>('load_code_queue_state');
+  return {
+    list1: Array.isArray(loaded.list1) ? loaded.list1 : [],
+    list2: Array.isArray(loaded.list2) ? loaded.list2 : [],
+    initialBatch: Array.isArray(loaded.initialBatch) ? loaded.initialBatch : [],
+  };
 }
 
 export async function saveCodeQueueState(queue: CodeQueueState): Promise<void> {
   if (!isTauri()) {
-    webQueue = { list1: [...queue.list1], list2: [...queue.list2] };
+    webQueue = {
+      list1: [...queue.list1],
+      list2: [...queue.list2],
+      initialBatch: [...queue.initialBatch],
+    };
     saveWebQueueToStorage(webQueue);
     return;
   }
   await invoke('save_code_queue_state', { queue });
 }
 
+export async function queueStepBackOne(
+  currentQueue?: CodeQueueState,
+): Promise<CodeQueueState> {
+  if (!isTauri()) {
+    const next: CodeQueueState = currentQueue
+      ? {
+          list1: [...currentQueue.list1],
+          list2: [...currentQueue.list2],
+          initialBatch: [...currentQueue.initialBatch],
+        }
+      : {
+          list1: [...webQueue.list1],
+          list2: [...webQueue.list2],
+          initialBatch: [...webQueue.initialBatch],
+        };
+    const last = next.list2.pop();
+    if (last !== undefined) {
+      next.list1.unshift(last);
+    }
+    webQueue = next;
+    saveWebQueueToStorage(next);
+    return next;
+  }
+  return invoke<CodeQueueState>('queue_step_back_one');
+}
+
+export async function queueResetFromIndex(
+  selectedIndex: number,
+  currentQueue?: CodeQueueState,
+): Promise<CodeQueueState> {
+  if (!isTauri()) {
+    const next: CodeQueueState = currentQueue
+      ? {
+          list1: [...currentQueue.list1],
+          list2: [...currentQueue.list2],
+          initialBatch: [...currentQueue.initialBatch],
+        }
+      : {
+          list1: [...webQueue.list1],
+          list2: [...webQueue.list2],
+          initialBatch: [...webQueue.initialBatch],
+        };
+    if (selectedIndex < 0 || selectedIndex >= next.list2.length) {
+      throw new Error(`Vị trí mã #${selectedIndex + 1} không hợp lệ.`);
+    }
+    const restored = next.list2.splice(selectedIndex);
+    next.list1 = [...restored, ...next.list1];
+    webQueue = next;
+    saveWebQueueToStorage(next);
+    return next;
+  }
+  return invoke<CodeQueueState>('queue_reset_from_index', { selectedIndex });
+}
+
+export async function queueResetBatch(
+  currentQueue?: CodeQueueState,
+): Promise<CodeQueueState> {
+  if (!isTauri()) {
+    const base: CodeQueueState = currentQueue
+      ? {
+          list1: [...currentQueue.list1],
+          list2: [...currentQueue.list2],
+          initialBatch: [...currentQueue.initialBatch],
+        }
+      : {
+          list1: [...webQueue.list1],
+          list2: [...webQueue.list2],
+          initialBatch: [...webQueue.initialBatch],
+        };
+    const restored =
+      base.initialBatch.length > 0
+        ? [...base.initialBatch]
+        : [...base.list2, ...base.list1];
+    webQueue = {
+      list1: restored,
+      list2: [],
+      initialBatch: restored,
+    };
+    saveWebQueueToStorage(webQueue);
+    return webQueue;
+  }
+  return invoke<CodeQueueState>('queue_reset_batch');
+}
+
 export async function startRecording(): Promise<boolean> {
   if (!isTauri()) {
-    if (webPlaying) return false;
+    if (webStatus !== 'idle') return false;
     webRecording = true;
     return true;
   }
@@ -236,6 +530,9 @@ export async function recordClick(
       y: fallbackY,
       delay: 500,
       press_duration: 60,
+      keyCombo: 'Enter',
+      pasteMode: 'ctrl_v_safe',
+      afterPasteKey: 'Enter',
     };
   }
   return invoke<MacroStepPayload | null>('record_click', {
@@ -247,11 +544,14 @@ export async function recordClick(
 export async function pasteNextFromQueue(
   sendCtrlV: boolean,
   currentQueue?: CodeQueueState,
+  pasteMode: PasteMode = 'ctrl_v_safe',
+  afterPasteKey = 'None',
 ): Promise<CodeQueueUpdate> {
   if (!isTauri()) {
-    const queue: CodeQueueState = currentQueue
-      ? { list1: [...currentQueue.list1], list2: [...currentQueue.list2] }
-      : { list1: [...webQueue.list1], list2: [...webQueue.list2] };
+    const queue = snapshotWebInitialBatch(
+      currentQueue ?? webQueue,
+      true,
+    );
 
     if (queue.list1.length === 0) {
       cycleWebQueueIfNeeded(queue);
@@ -270,6 +570,10 @@ export async function pasteNextFromQueue(
       }
       try {
         window.localStorage.setItem('jms-web-last-clipboard', code);
+        window.localStorage.setItem(
+          'jms-web-last-paste-meta',
+          JSON.stringify({ sendCtrlV, pasteMode, afterPasteKey, code }),
+        );
       } catch {
         // Ignore storage error
       }
@@ -277,10 +581,19 @@ export async function pasteNextFromQueue(
 
     webQueue = queue;
     saveWebQueueToStorage(queue);
-    return { list1: queue.list1, list2: queue.list2, activeCode: code };
+    return {
+      list1: queue.list1,
+      list2: queue.list2,
+      initialBatch: queue.initialBatch,
+      activeCode: code,
+    };
   }
 
-  return invoke<CodeQueueUpdate>('paste_next_from_queue', { sendCtrlV });
+  return invoke<CodeQueueUpdate>('paste_next_from_queue', {
+    sendCtrlV,
+    pasteMode,
+    afterPasteKey,
+  });
 }
 
 export async function copyTextToClipboard(text: string): Promise<void> {
@@ -302,88 +615,164 @@ export async function executeSequence(
   repeatAfterCycle: boolean,
 ): Promise<boolean> {
   if (!isTauri()) {
-    if (sequence.length === 0 || webRecording || webPlaying) return false;
-    webPlaying = true;
-    webPaused = false;
-    webStopRequested = false;
-    webQueue = { list1: [...codeQueue.list1], list2: [...codeQueue.list2] };
+    if (sequence.length === 0 || webRecording || webStatus !== 'idle') {
+      return false;
+    }
 
-    webListeners.forEach((l) => l.onState('running'));
+    webActiveRunId += 1;
+    const myRunId = webActiveRunId;
+    const controller = new AbortController();
+    webAbortController = controller;
+    webStatus = 'running';
+    webSequence = sequence.map((s) => ({ ...s }));
+    webRepeatAfterCycle = repeatAfterCycle;
+
+    const isCodeMode = runMode === 'code_paste';
+    webQueue = isCodeMode
+      ? snapshotWebInitialBatch(codeQueue, true)
+      : {
+          list1: [...codeQueue.list1],
+          list2: [...codeQueue.list2],
+          initialBatch: [...codeQueue.initialBatch],
+        };
+
+    if (isCodeMode) {
+      saveWebQueueToStorage(webQueue);
+      const snapshot: CodeQueueUpdate = {
+        list1: [...webQueue.list1],
+        list2: [...webQueue.list2],
+        initialBatch: [...webQueue.initialBatch],
+        activeCode: null,
+      };
+      webListeners.forEach((l) => l.onQueueUpdate(snapshot));
+    }
+
+    webListeners.forEach((l) =>
+      l.onState({ status: 'running', runId: myRunId }),
+    );
 
     void (async () => {
-      const isCodeMode = runMode === 'code_paste';
+      try {
+        while (!controller.signal.aborted && webActiveRunId === myRunId) {
+          let consumedInPass = false;
 
-      while (!webStopRequested) {
-        let consumedInPass = false;
+          for (let i = 0; i < webSequence.length; i += 1) {
+            if (!(await waitWebIfPaused(controller.signal, myRunId))) break;
 
-        for (let i = 0; i < sequence.length; i += 1) {
-          if (webStopRequested) break;
-          if (!(await waitWebPauseOrStop())) break;
+            const step = webSequence[i];
+            const progress: PlaybackInfo = {
+              current: i + 1,
+              total: webSequence.length,
+              runId: myRunId,
+            };
+            webListeners.forEach((l) => l.onStep(progress));
 
-          const step = sequence[i];
-          const progress = { current: i + 1, total: sequence.length };
-          webListeners.forEach((l) => l.onStep(progress));
+            if (
+              i > 0 &&
+              !(await sleepWebInterruptible(
+                Math.max(10, step.delay),
+                controller.signal,
+                myRunId,
+              ))
+            ) {
+              break;
+            }
+            if (controller.signal.aborted || webActiveRunId !== myRunId) break;
 
-          if (i > 0 && !(await sleepWebInterruptible(Math.max(10, step.delay)))) {
+            if (step.action === 'pause_macro') {
+              webStatus = 'paused';
+              webListeners.forEach((l) =>
+                l.onState({ status: 'paused', runId: myRunId }),
+              );
+              if (!(await waitWebIfPaused(controller.signal, myRunId))) break;
+            } else if (step.action === 'key_press') {
+              try {
+                window.localStorage.setItem(
+                  'jms-web-last-key',
+                  step.keyCombo || 'Enter',
+                );
+              } catch {
+                // Ignore
+              }
+            } else if (step.action === 'paste_next_code') {
+              if (!isCodeMode) continue;
+              const nextCode = webQueue.list1.shift();
+              if (!nextCode) break;
+
+              if (step.pasteMode !== 'type_text') {
+                if (!(await sleepWebInterruptible(100, controller.signal, myRunId))) {
+                  webQueue.list1.unshift(nextCode);
+                  break;
+                }
+              }
+
+              try {
+                window.localStorage.setItem('jms-web-last-clipboard', nextCode);
+                if (!isNoneKeyCombo(step.afterPasteKey)) {
+                  window.localStorage.setItem(
+                    'jms-web-last-key',
+                    step.afterPasteKey,
+                  );
+                }
+              } catch {
+                // Ignore
+              }
+
+              webQueue.list2.push(nextCode);
+              consumedInPass = true;
+              saveWebQueueToStorage(webQueue);
+              const snapshot: CodeQueueUpdate = {
+                list1: [...webQueue.list1],
+                list2: [...webQueue.list2],
+                initialBatch: [...webQueue.initialBatch],
+                activeCode: nextCode,
+              };
+              webListeners.forEach((l) => l.onQueueUpdate(snapshot));
+            }
+          }
+
+          if (
+            controller.signal.aborted ||
+            webActiveRunId !== myRunId ||
+            !isCodeMode
+          ) {
             break;
           }
-          if (webStopRequested) break;
 
-          if (step.action === 'pause_macro') {
-            webPaused = true;
-            webListeners.forEach((l) => l.onState('paused'));
-            if (!(await waitWebPauseOrStop())) break;
-            webListeners.forEach((l) => l.onState('running'));
-          } else if (step.action === 'paste_next_code') {
-            if (!isCodeMode) continue;
-            const nextCode = webQueue.list1.shift();
-            if (!nextCode) break;
-
-            try {
-              window.localStorage.setItem('jms-web-last-clipboard', nextCode);
-            } catch {
-              // Ignore
-            }
-            webQueue.list2.push(nextCode);
-            consumedInPass = true;
+          let shouldContinue = false;
+          if (webQueue.list1.length > 0 && consumedInPass) {
+            shouldContinue = true;
+          } else if (cycleWebQueueIfNeeded(webQueue)) {
             saveWebQueueToStorage(webQueue);
             const snapshot: CodeQueueUpdate = {
               list1: [...webQueue.list1],
               list2: [...webQueue.list2],
-              activeCode: nextCode,
+              initialBatch: [...webQueue.initialBatch],
+              activeCode: null,
             };
             webListeners.forEach((l) => l.onQueueUpdate(snapshot));
+            shouldContinue = webRepeatAfterCycle && consumedInPass;
+          }
+
+          if (
+            !shouldContinue ||
+            !(await sleepWebInterruptible(120, controller.signal, myRunId))
+          ) {
+            break;
           }
         }
-
-        if (webStopRequested || !isCodeMode) break;
-
-        let shouldContinue = false;
-        if (webQueue.list1.length > 0 && consumedInPass) {
-          shouldContinue = true;
-        } else if (cycleWebQueueIfNeeded(webQueue)) {
-          saveWebQueueToStorage(webQueue);
-          const snapshot: CodeQueueUpdate = {
-            list1: [...webQueue.list1],
-            list2: [...webQueue.list2],
-            activeCode: null,
-          };
-          webListeners.forEach((l) => l.onQueueUpdate(snapshot));
-          shouldContinue = repeatAfterCycle && consumedInPass;
-        }
-
-        if (!shouldContinue || !(await sleepWebInterruptible(120))) {
-          break;
+      } finally {
+        // Equivalent to modifier & state cleanup guard
+        if (webActiveRunId === myRunId) {
+          webStatus = 'idle';
+          webAbortController = null;
+          wakeWebPauseWaiters();
+          webListeners.forEach((l) => {
+            l.onState({ status: 'idle', runId: myRunId });
+            l.onDone({ runId: myRunId });
+          });
         }
       }
-
-      webPlaying = false;
-      webPaused = false;
-      webStopRequested = false;
-      webListeners.forEach((l) => {
-        l.onState('idle');
-        l.onDone();
-      });
     })();
 
     return true;
@@ -399,29 +788,66 @@ export async function executeSequence(
 
 export async function pausePlayback(): Promise<boolean> {
   if (!isTauri()) {
-    if (!webPlaying) return false;
-    webPaused = true;
-    webListeners.forEach((l) => l.onState('paused'));
+    if (webStatus !== 'running') return false;
+    webStatus = 'paused';
+    const runId = webActiveRunId;
+    webListeners.forEach((l) => l.onState({ status: 'paused', runId }));
     return true;
   }
   return invoke<boolean>('pause_playback');
 }
 
-export async function resumePlayback(): Promise<boolean> {
+export async function resumePlayback(
+  updatedSequence?: MacroStepPayload[],
+  updatedQueue?: CodeQueueState,
+  updatedRepeat?: boolean,
+): Promise<boolean> {
   if (!isTauri()) {
-    if (!webPlaying) return false;
-    webPaused = false;
-    webListeners.forEach((l) => l.onState('running'));
+    if (webStatus !== 'paused') return false;
+    if (updatedSequence && updatedSequence.length > 0) {
+      webSequence = updatedSequence.map((s) => ({ ...s }));
+    }
+    if (updatedQueue) {
+      webQueue = {
+        list1: [...updatedQueue.list1],
+        list2: [...updatedQueue.list2],
+        initialBatch: [...updatedQueue.initialBatch],
+      };
+      saveWebQueueToStorage(webQueue);
+    }
+    if (typeof updatedRepeat === 'boolean') {
+      webRepeatAfterCycle = updatedRepeat;
+    }
+    webStatus = 'running';
+    wakeWebPauseWaiters();
+    const runId = webActiveRunId;
+    webListeners.forEach((l) => l.onState({ status: 'running', runId }));
     return true;
   }
-  return invoke<boolean>('resume_playback');
+
+  return invoke<boolean>('resume_playback', {
+    updatedSequence: updatedSequence ?? null,
+    updatedQueue: updatedQueue ?? null,
+    updatedRepeat: updatedRepeat ?? null,
+  });
 }
 
 export async function stopPlayback(): Promise<boolean> {
   if (!isTauri()) {
-    webPaused = false;
-    webStopRequested = true;
-    return true;
+    const oldRunId = webActiveRunId;
+    const wasActive = webStatus !== 'idle';
+    webActiveRunId += 1;
+    webStatus = 'idle';
+    webAbortController?.abort();
+    webAbortController = null;
+    wakeWebPauseWaiters();
+    if (wasActive) {
+      webListeners.forEach((l) => {
+        l.onState({ status: 'idle', runId: oldRunId });
+        l.onDone({ runId: oldRunId });
+      });
+    }
+    return wasActive;
   }
   return invoke<boolean>('stop_playback');
 }

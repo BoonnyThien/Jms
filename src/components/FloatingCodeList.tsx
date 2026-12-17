@@ -1,6 +1,6 @@
-import React, { forwardRef, useEffect, useState } from 'react';
-import { useDraggable } from '../hooks/useDraggable';
-import type { Point2D } from '../types/macro';
+import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { useFloatingSnap } from '../hooks/useFloatingSnap';
+import type { Point2D, SnapGuideLines } from '../types/macro';
 import {
   formatCodeTextareaInput,
   isValidTwelveDigitCode,
@@ -9,17 +9,22 @@ import {
 
 interface FloatingCodeListProps {
   pos: Point2D;
+  peerRefs?: React.RefObject<HTMLDivElement | null>[];
+  snapEnabled: boolean;
   list1: string[];
   list2: string[];
+  initialBatch: string[];
   repeatAfterCycle: boolean;
   lastCopiedCode: string | null;
   disabled: boolean;
   onPositionChange: (pos: Point2D) => void;
   onDraggingChange: (dragging: boolean) => void;
+  onSnapGuidesChange?: (guides: SnapGuideLines | null) => void;
   onList1Change: (codes: string[]) => void;
-  onMoveAllList2ToList1: () => void;
+  onStepBackOne: () => void;
+  onResetFromSelected: (selectedIndex: number) => void;
+  onResetFullBatch: () => void;
   onClearList1: () => void;
-  onClearList2: () => void;
   onManualPasteNext: () => void;
   onToggleRepeat: (repeat: boolean) => void;
   onClose: () => void;
@@ -29,33 +34,48 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
   function FloatingCodeList(
     {
       pos: initialPos,
+      peerRefs = [],
+      snapEnabled,
       list1,
       list2,
+      initialBatch,
       repeatAfterCycle,
       lastCopiedCode,
       disabled,
       onPositionChange,
       onDraggingChange,
+      onSnapGuidesChange,
       onList1Change,
-      onMoveAllList2ToList1,
+      onStepBackOne,
+      onResetFromSelected,
+      onResetFullBatch,
       onClearList1,
-      onClearList2,
       onManualPasteNext,
       onToggleRepeat,
       onClose,
     },
-    ref,
+    forwardedRef,
   ) {
-    const { pos, startDrag } = useDraggable({
+    const localRef = useRef<HTMLDivElement>(null);
+    useImperativeHandle(forwardedRef, () => localRef.current as HTMLDivElement);
+
+    const { pos, startDrag } = useFloatingSnap({
       initialPos,
+      selfRef: localRef,
+      peerRefs,
+      snapEnabled,
       onDraggingChange,
       onPositionChange,
+      onSnapGuidesChange,
     });
 
     const [rawText, setRawText] = useState(() => list1.join('\n'));
     const [activeTab, setActiveTab] = useState<'list1' | 'list2'>('list1');
+    const [selectedList2Index, setSelectedList2Index] = useState<number | null>(
+      null,
+    );
 
-    // Sync textarea when backend playback updates List 1
+    // Sync textarea when backend playback or recovery actions update List 1
     useEffect(() => {
       const currentParsed = parseCodeLines(rawText);
       const isSame =
@@ -65,6 +85,15 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
         setRawText(list1.join('\n'));
       }
     }, [list1]);
+
+    useEffect(() => {
+      if (
+        selectedList2Index !== null &&
+        selectedList2Index >= list2.length
+      ) {
+        setSelectedList2Index(list2.length > 0 ? list2.length - 1 : null);
+      }
+    }, [list2.length, selectedList2Index]);
 
     const handleTextareaChange = (
       event: React.ChangeEvent<HTMLTextAreaElement>,
@@ -78,23 +107,31 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
       (code) => !isValidTwelveDigitCode(code),
     ).length;
 
+    const totalBatchCount =
+      initialBatch.length > 0
+        ? initialBatch.length
+        : list1.length + list2.length;
+
     return (
       <div
-        ref={ref}
+        ref={localRef}
         id="floating-code-list"
         className="glass-card fixed z-[100000] rounded-2xl select-none flex flex-col border border-indigo-400/20"
         style={{
           left: `${pos.x}px`,
           top: `${pos.y}px`,
-          width: '320px',
-          maxHeight: '460px',
+          width: '348px',
+          maxHeight: '500px',
         }}
         onMouseDown={(event) => event.stopPropagation()}
         onClick={(event) => event.stopPropagation()}
       >
         {/* Header */}
         <div
-          onMouseDown={startDrag}
+          onMouseDown={(event) => {
+            if ((event.target as HTMLElement).closest('button')) return;
+            startDrag(event);
+          }}
           className="flex items-center justify-between px-3.5 py-2 cursor-grab active:cursor-grabbing border-b border-white/5"
         >
           <div className="flex items-center gap-2">
@@ -102,6 +139,11 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
             <span className="text-white/90 text-xs font-bold tracking-wide">
               List Mã 12 Số
             </span>
+            {totalBatchCount > 0 && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-white/50 font-mono">
+                Lô: {totalBatchCount}
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -168,7 +210,7 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
                 onClick={onManualPasteNext}
                 disabled={disabled || (list1.length === 0 && list2.length === 0)}
                 className="flex-1 ctrl-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 disabled:opacity-30 disabled:cursor-not-allowed"
-                title="Copy mã đầu List 1, dán Ctrl+V và đẩy sang List 2"
+                title="Copy mã đầu List 1, dán theo chế độ an toàn và đẩy sang List 2"
               >
                 📋 Copy & Dán mã kế
               </button>
@@ -189,48 +231,92 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
         ) : (
           <div className="p-3 flex flex-col gap-2">
             <div className="flex items-center justify-between text-[10px] text-white/45">
-              <span>Mã đã copy/paste xong</span>
-              <span>Sẽ tự đẩy về List 1 khi hết</span>
+              <span>Bấm chọn 1 mã để đặt lại từ mốc lỗi</span>
+              {selectedList2Index !== null && (
+                <span className="text-amber-300 font-mono">
+                  Chọn #{selectedList2Index + 1}/{list2.length}
+                </span>
+              )}
             </div>
 
-            <div className="step-list h-[156px] overflow-y-auto rounded-lg bg-white/[0.03] border border-white/5 p-2 space-y-1">
+            <div className="step-list h-[160px] overflow-y-auto rounded-lg bg-white/[0.03] border border-white/5 p-1.5 space-y-1">
               {list2.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-[11px] text-white/25">
                   Chưa có mã nào đã chạy
                 </div>
               ) : (
-                list2.map((code, index) => (
-                  <div
-                    key={`${code}-${index}`}
-                    className="flex items-center justify-between px-2 py-1 rounded bg-white/[0.03] text-xs font-mono text-emerald-300/90"
-                  >
-                    <span className="text-[10px] text-white/30">
-                      #{index + 1}
-                    </span>
-                    <span>{code}</span>
-                  </div>
-                ))
+                list2.map((code, index) => {
+                  const isSelected = selectedList2Index === index;
+                  return (
+                    <button
+                      key={`${code}-${index}`}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() =>
+                        setSelectedList2Index(isSelected ? null : index)
+                      }
+                      className={[
+                        'w-full flex items-center justify-between px-2 py-1 rounded text-xs font-mono transition-colors',
+                        isSelected
+                          ? 'bg-amber-500/25 text-amber-100 border border-amber-400/50'
+                          : 'bg-white/[0.03] text-emerald-300/90 hover:bg-white/[0.07] border border-transparent',
+                        disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
+                      ].join(' ')}
+                    >
+                      <span className="text-[10px] text-white/40">
+                        #{index + 1}
+                      </span>
+                      <span>{code}</span>
+                    </button>
+                  );
+                })
               )}
             </div>
 
-            <div className="flex items-center gap-1.5">
+            {/* 3 Recovery Operations */}
+            <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
-                onClick={onMoveAllList2ToList1}
+                onClick={onStepBackOne}
                 disabled={disabled || list2.length === 0}
-                className="flex-1 ctrl-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-30 disabled:cursor-not-allowed"
+                className="ctrl-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-amber-500/20 text-amber-200 hover:bg-amber-500/30 disabled:opacity-30 disabled:cursor-not-allowed"
+                title="Đưa mã vừa chạy cuối cùng ở List 2 quay lại đầu List 1"
               >
-                ↩ Đẩy hết về List 1
+                ↩ Lùi 1 mã
               </button>
               <button
                 type="button"
-                onClick={onClearList2}
-                disabled={disabled || list2.length === 0}
-                className="ctrl-btn py-1.5 px-2.5 rounded-lg text-[11px] bg-white/5 text-white/50 hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-30 disabled:cursor-not-allowed"
+                onClick={() => {
+                  if (selectedList2Index !== null) {
+                    onResetFromSelected(selectedList2Index);
+                    setSelectedList2Index(null);
+                  }
+                }}
+                disabled={disabled || selectedList2Index === null}
+                className="ctrl-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-sky-500/20 text-sky-200 hover:bg-sky-500/30 disabled:opacity-30 disabled:cursor-not-allowed"
+                title="Đẩy từ mã đã chọn về cuối List 2 quay lại đầu List 1, giữ nguyên các mã xong trước đó"
               >
-                Xóa
+                ⟲ Từ mã chọn
+                {selectedList2Index !== null ? ` (#${selectedList2Index + 1})` : ''}
               </button>
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedList2Index(null);
+                onResetFullBatch();
+              }}
+              disabled={
+                disabled ||
+                (list1.length === 0 &&
+                  list2.length === 0 &&
+                  initialBatch.length === 0)
+              }
+              className="w-full ctrl-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-30 disabled:cursor-not-allowed"
+              title="Khôi phục toàn bộ lô gốc về List 1 và xóa sạch List 2"
+            >
+              ⟳ Reset toàn bộ lô ({totalBatchCount})
+            </button>
           </div>
         )}
 
@@ -248,7 +334,7 @@ export const FloatingCodeList = forwardRef<HTMLDivElement, FloatingCodeListProps
           </label>
           {lastCopiedCode && (
             <div className="text-[10px] text-sky-300/80 font-mono truncate">
-              Đã nạp clipboard: {lastCopiedCode}
+              Đã xử lý gần nhất: {lastCopiedCode}
             </div>
           )}
         </div>

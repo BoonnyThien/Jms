@@ -87,3 +87,30 @@
   ```bash
   git checkout main && git reset --hard da38ee1
   ```
+
+---
+
+## Phiên #5 — Nâng cấp dán mã .exe, State Machine 3 trạng thái, Snapshot & Kéo thả tự do / Phím ấn (`DONE`)
+* **Thời gian:** `2026-12-17 21:08 (+07:00)`
+* **Nhánh:** `feat/paste-state-layout-keys`
+* **Rollback To (Trước phiên):** `57b2bb1`
+* **Checkpoint (Code):** `6d1a7c6`
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * Thiết lập `.rule` luôn lưu tiến trình log tại `/home/boonnyboon/Project/Tauri/.agents/rules/always-progress-log.md` và plugin toàn cục `~/.gemini/config/plugins/always-progress-log/` (`plugin.json`, `rules/AGENTS.md`); đóng gói kinh nghiệm & đặc tả thành `.skill` tại `/home/boonnyboon/Project/Tauri/.agents/skills/jms-desktop-automation/SKILL.md`.
+  * **Nhóm 1 (Dán mã ổn định trên `.exe` & Admin/UIPI):** Bổ sung chế độ `"Ctrl+V (an toàn)"` (ghi clipboard -> chờ 100ms -> nhấn giữ Ctrl 40ms -> nhấn/nhả V 40ms -> nhả Ctrl + scan code `MapVirtualKeyW`) và `"Gõ trực tiếp"` (`type_text`) trong `src-tauri/src/input.rs`; thêm `src-tauri/src/platform.rs` kiểm tra `IsUserAnAdmin` & nút `"Chạy Admin"` (`ShellExecuteW("runas")`) cô lập trong `#[cfg(target_os = "windows")]`.
+  * **Nhóm 2 (State Machine 3 trạng thái, Hủy tức thì & Khôi phục lô mã):** Tạo `src-tauri/src/playback.rs` (`Idle`/`Running`/`Paused`, `run_id` + `Condvar` đánh thức 0ms, `WorkerCleanupGuard` nhả toàn bộ modifier khi thoát/ngắt), Frontend dùng `AbortController`, mở khóa toàn bộ bảng bước/delay/List mã/nút khi `PAUSED`, giữ vùng nút nổi nhận chuột khi `RUNNING` để bấm Tạm dừng/Ngắt hẳn bất cứ lúc nào; thêm `initialBatch` snapshot và 3 thao tác `Lùi 1 mã`, `Đặt lại từ mã đã chọn`, `Reset toàn bộ lô` trong `FloatingCodeList.tsx` & `storage.rs`.
+  * **Nhóm 3 (Kéo thả tự do, Snap dính cạnh & Lưu bố cục):** Tạo `src/hooks/useFloatingSnap.ts` (Pointer Events + clamp viewport + snap dính cạnh); nâng cấp `MacroPanel.tsx` (tay cầm kéo đổi thứ tự dòng, nhân bản/chèn nhanh/xóa, kéo khối lệnh từ palette thả vào vị trí bất kỳ); nâng cấp `FloatingControls.tsx` (kéo đổi thứ tự nút, ẩn/hiện nút, nút `Reset`, xoay ngang/dọc); lưu bố cục vào `app_data_dir()/layout.json`.
+  * **Nhóm 4 (Phím ấn mặc định Enter, Chip tương tác & Chống lặp):** Thêm bước `key_press` (mặc định `Enter`), thiết lập nhanh `Sau khi dán: [ ↵ Enter ]` trên bước `Dán mã`, tạo `src/components/KeyComboChip.tsx` (bấm trực tiếp để bắt tổ hợp phím, `Esc` hủy, menu chọn nhanh); tạm gỡ hotkey `playPause` khi `RUNNING` và cảnh báo trùng phím trong `utils/hotkeys.ts`, `MacroPanel.tsx`, `HotkeySettings.tsx`, `App.tsx`.
+* **Danh sách tệp tác động:**
+  * Rust: `src-tauri/src/platform.rs` (mới), `src-tauri/src/playback.rs` (mới), `src-tauri/src/input.rs`, `src-tauri/src/storage.rs`, `src-tauri/src/lib.rs` (không thay đổi `Cargo.toml`, `tauri.conf.json`, `capabilities/default.json`).
+  * Frontend: `src/hooks/useFloatingSnap.ts` (mới), `src/components/KeyComboChip.tsx` (mới), `src/types/macro.ts`, `src/utils/hotkeys.ts`, `src/hooks/useDraggable.ts`, `src/services/tauriApi.ts`, `src/components/HotkeySettings.tsx`, `src/components/FloatingCodeList.tsx`, `src/components/FloatingControls.tsx`, `src/components/MacroPanel.tsx`, `src/App.tsx`, `src/index.css`.
+* **Kiểm tra:**
+  * `npm --prefix /home/boonnyboon/Project/Tauri/Jms run build` (`tsc --noEmit && vite build`): đạt `0` lỗi (`46 modules`, `dist/assets/index-C8kMaLHd.js`).
+  * Kiểm thử E2E bằng Headless Firefox WebDriver BiDi trên `vite preview`: đạt `7/7 PASS` (`0` lỗi JS console).
+  * Rà soát `src-tauri/src/`: `0` `.unwrap()`/`.expect()` trong mã production.
+  * `cargo check` (Linux & Windows GNU target) chưa hoàn tất trên máy hiện tại do thiếu `libwebkit2gtk-4.1-dev` hệ thống và thiếu crate cache offline `arboard v3.7.0` trong sandbox; cần xác nhận biên dịch đầy đủ qua GitHub Actions `windows-latest` / `ubuntu-22.04`.
+* **Lệnh khôi phục về trạng thái trước Phiên #5:**
+  ```bash
+  git checkout main && git reset --hard 57b2bb1
+  ```

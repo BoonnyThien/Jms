@@ -149,3 +149,26 @@
   ```bash
   git checkout main && git reset --hard 53956d4
   ```
+
+---
+
+## Phiên #8 — Wheel ô số, Sửa tương phản màu, Độ nảy tương tác, Size tối giản & Ghost Mode (`DONE`)
+* **Thời gian:** `2026-12-17 22:32 (+07:00)`
+* **Nhánh:** `feat/wheel-ui-bounce-compact-ghost` $\rightarrow$ `main`
+* **Rollback To (Trước phiên):** `463c63f` (`v3.1.1`)
+* **Checkpoint (Code):** `206c5b2`
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * **Xác minh lỗi biên dịch `E0501`:** `origin/main` (`857d803` / `463c63f`) đã sửa `E0501` trong `src-tauri/src/input.rs` (tách `send_mouse_button`); đã fast-forward `main` lên `463c63f` trước khi nâng cấp tiếp.
+  * **Lăn chuột ô số (`NumberWheelInput.tsx`):** Hỗ trợ lăn chuột trực tiếp trên các ô `X`, `Y` (`±1px`, `Shift ±10`, `Alt ±5`) và `Delay` (`±50ms`, `Shift ±250`, `Alt ±10`, `min=10`) với `{ passive: false }` để không cuộn nhầm bảng bước, kèm hiệu ứng nảy `.wheel-bump-up`/`.wheel-bump-down`.
+  * **Sửa tương phản màu & độ nảy (`index.css`, các component UI):** Khắc phục nền `<select>`/`<option>` bị đè màu chữ bằng `color-scheme: dark` + nền tối `#141727` / `#121524`, tăng độ đục `.glass-card` (`0.95`) và `.glass-card--popover` (`0.98`), nâng tương phản chữ `slate-100..400`; thêm phản ứng nảy lò xo (`--spring-bounce`), nổi nhẹ khi di chuột/chạm/kéo trên nút, ô số, dòng bảng và thẻ panel.
+  * **Kích cỡ tối giản (`uiSize: "minimal"`) & Ghost Mode (`ghostMode: true`):** Bổ sung nút đổi size tối giản (`396px`) và nút **👻 Xuyên chuột** (giữ `MacroPanel` + `FloatingCodeList` hiển thị nhưng click xuyên qua xuống app nền, luôn giữ `FloatingControls` và phím tắt `Ctrl+Shift+G` để tắt/bật lại), lưu bền vững trong `app_data_dir()/layout.json` (`storage.rs`).
+  * **Phát hành `v3.1.2`:** Nâng phiên bản `3.1.2` tại `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, merge `main` và gắn tag `v3.1.2`.
+* **Kiểm tra:**
+  * `npm --prefix /home/boonnyboon/Project/Tauri/Jms run build` (`tsc --noEmit && vite build`): đạt `0` lỗi (`coordinate-auto-clicker@3.1.2`, `48 modules`).
+  * Headless Firefox BiDi E2E trên `vite preview`: `e2e_test.py` (`7/7 PASS`) + `e2e_v312.py` (`5/5 PASS`), `0` lỗi JS console.
+  * `cargo check` không chạy offline được trên máy Linux hiện tại (thiếu `libwebkit2gtk-4.1-dev` và `arboard v3.7.0` cache offline); bản build Windows/Linux đầy đủ chạy trên GitHub Actions khi push tag `v3.1.2`.
+* **Lệnh khôi phục về `v3.1.1` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard 463c63f
+  ```

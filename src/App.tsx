@@ -7,8 +7,11 @@ import {
   DEFAULT_SETTINGS,
   bindGlobalShortcut,
   executeSequence,
+  exportMacroHistory,
   getCursorViewportPos,
   getElevationStatus,
+  getMacroHistoryPath,
+  importMacroHistory,
   isDesktopRuntime,
   loadAppSettings,
   loadCodeQueueState,
@@ -97,6 +100,7 @@ export default function App() {
   const [steps, setSteps] = useState<EditableStep[]>([]);
   const [macroHistory, setMacroHistory] = useState<MacroHistoryItem[]>([]);
   const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
+  const [historyFilePath, setHistoryFilePath] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>('idle');
   const [playbackInfo, setPlaybackInfo] = useState<PlaybackInfo | null>(null);
@@ -154,12 +158,14 @@ export default function App() {
           loadedQueue,
           elevation,
           loadedHistory,
+          histPath,
         ] = await Promise.all([
           loadAppSettings(),
           loadLayoutConfig(),
           loadCodeQueueState(),
           getElevationStatus(),
           loadMacroHistory(),
+          getMacroHistoryPath(),
         ]);
         if (!mounted) return;
         setSettings(loadedSettings);
@@ -167,6 +173,7 @@ export default function App() {
         setCodeQueue(loadedQueue);
         setElevationStatus(elevation);
         setMacroHistory(loadedHistory);
+        setHistoryFilePath(histPath);
       } catch (err) {
         if (mounted) setErrorMessage(String(err));
       } finally {
@@ -922,10 +929,14 @@ export default function App() {
       const name = rawName.trim() || `Lịch sử ${macroHistory.length + 1}`;
       const preserveCurrentSteps = activeHistoryId === null && steps.length > 0;
       const initialSteps = preserveCurrentSteps ? toExportSteps(steps) : [];
+      const initialHotkeys: HotkeyBindings = preserveCurrentSteps
+        ? { ...settings.hotkeys }
+        : { ...DEFAULT_SETTINGS.hotkeys };
       const newItem: MacroHistoryItem = {
         id,
         name,
         steps: initialSteps,
+        hotkeys: initialHotkeys,
         updatedAt: Date.now(),
       };
       setMacroHistory((prev) => {
@@ -936,9 +947,10 @@ export default function App() {
       setActiveHistoryId(id);
       if (!preserveCurrentSteps) {
         setSteps([]);
+        updateSettings((prev) => ({ ...prev, hotkeys: initialHotkeys }));
       }
     },
-    [macroHistory.length, activeHistoryId, steps],
+    [macroHistory.length, activeHistoryId, steps, settings.hotkeys, updateSettings],
   );
 
   const handleSelectHistory = useCallback(
@@ -960,8 +972,30 @@ export default function App() {
           afterPasteKey: item.afterPasteKey ?? 'Enter',
         })),
       );
+      const historyHotkeys: HotkeyBindings = {
+        ...DEFAULT_SETTINGS.hotkeys,
+        ...(found.hotkeys ?? {}),
+      };
+      updateSettings((prev) => ({ ...prev, hotkeys: historyHotkeys }));
     },
-    [macroHistory],
+    [macroHistory, updateSettings],
+  );
+
+  const handleHotkeysChange = useCallback(
+    (nextHotkeys: HotkeyBindings) => {
+      updateSettings((prev) => ({ ...prev, hotkeys: nextHotkeys }));
+      if (!activeHistoryId) return;
+      setMacroHistory((prev) => {
+        const next = prev.map((item) =>
+          item.id === activeHistoryId
+            ? { ...item, hotkeys: { ...nextHotkeys }, updatedAt: Date.now() }
+            : item,
+        );
+        void saveMacroHistory(next);
+        return next;
+      });
+    },
+    [activeHistoryId, updateSettings],
   );
 
   const handleRenameHistory = useCallback((id: string, nextName: string) => {
@@ -976,6 +1010,61 @@ export default function App() {
       void saveMacroHistory(next);
       return next;
     });
+  }, []);
+
+  const handleExportHistoryAll = useCallback(async () => {
+    setErrorMessage(null);
+    try {
+      await exportMacroHistory(macroHistory, 'macro_history.json');
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  }, [macroHistory]);
+
+  const handleExportHistoryOne = useCallback(
+    async (id: string) => {
+      const target = macroHistory.find((item) => item.id === id);
+      if (!target) return;
+      setErrorMessage(null);
+      try {
+        const safeName =
+          target.name
+            .replace(/[\\/:*?"<>|]+/g, '_')
+            .replace(/\s+/g, '_')
+            .slice(0, 48) || 'macro_history';
+        await exportMacroHistory([target], `${safeName}.json`);
+      } catch (err) {
+        setErrorMessage(String(err));
+      }
+    },
+    [macroHistory],
+  );
+
+  const handleImportHistoryJson = useCallback(async () => {
+    setErrorMessage(null);
+    try {
+      const imported = await importMacroHistory();
+      if (!imported || imported.length === 0) return;
+      setMacroHistory((prev) => {
+        const existingIds = new Set(prev.map((item) => item.id));
+        const normalizedImported = imported.map((item, idx) => {
+          const nextId = existingIds.has(item.id)
+            ? `hist_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`
+            : item.id;
+          existingIds.add(nextId);
+          return {
+            ...item,
+            id: nextId,
+            updatedAt: Date.now(),
+          };
+        });
+        const next = [...normalizedImported, ...prev];
+        void saveMacroHistory(next);
+        return next;
+      });
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
   }, []);
 
   const handleDeleteHistory = useCallback((id: string) => {
@@ -1184,6 +1273,7 @@ export default function App() {
           conflicts={hotkeyConflicts}
           history={macroHistory}
           activeHistoryId={activeHistoryId}
+          historyFilePath={historyFilePath}
           elevationStatus={elevationStatus}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
@@ -1191,6 +1281,9 @@ export default function App() {
           onCreateHistory={handleCreateHistory}
           onSelectHistory={handleSelectHistory}
           onRenameHistory={handleRenameHistory}
+          onExportHistoryAll={() => void handleExportHistoryAll()}
+          onExportHistoryOne={(id) => void handleExportHistoryOne(id)}
+          onImportHistoryJson={() => void handleImportHistoryJson()}
           onDeleteHistory={handleDeleteHistory}
           onPositionChange={(panelPos: Point2D) =>
             updateLayout((prev) => ({ ...prev, panelPos }))
@@ -1220,9 +1313,7 @@ export default function App() {
           onUpdateStep={handleUpdateStep}
           onRemoveStep={handleRemoveStep}
           onClearAll={handleClearAll}
-          onHotkeysChange={(hotkeys: HotkeyBindings) =>
-            updateSettings((prev) => ({ ...prev, hotkeys }))
-          }
+          onHotkeysChange={handleHotkeysChange}
           onCapturingKeyChange={handleCapturingKeyChange}
           onDraggingChange={handleDraggingChange}
           onClosePanel={() =>

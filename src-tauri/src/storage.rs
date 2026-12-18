@@ -120,6 +120,8 @@ pub struct MacroHistoryItem {
     pub name: String,
     pub steps: Vec<serde_json::Value>,
     #[serde(default)]
+    pub hotkeys: HotkeyBindings,
+    #[serde(default)]
     pub updated_at: u64,
 }
 
@@ -288,6 +290,10 @@ pub fn load_code_queue(app: &AppHandle) -> Result<CodeQueueState, String> {
 
 pub fn save_code_queue(app: &AppHandle, queue: &CodeQueueState) -> Result<(), String> {
     save_json(app, "code_queue.json", queue)
+}
+
+pub fn macro_history_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(ensure_app_data_dir(app)?.join("macro_history.json"))
 }
 
 pub fn load_macro_history(app: &AppHandle) -> Result<Vec<MacroHistoryItem>, String> {

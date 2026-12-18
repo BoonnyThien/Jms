@@ -4,6 +4,7 @@ import { KeyComboChip } from './KeyComboChip';
 
 interface HotkeySettingsProps {
   hotkeys: HotkeyBindings;
+  activeHistoryName?: string | null;
   disabled: boolean;
   conflicts: HotkeyConflict[];
   onChange: (nextHotkeys: HotkeyBindings) => void;
@@ -21,6 +22,7 @@ const HOTKEY_FIELDS: { key: keyof HotkeyBindings; label: string }[] = [
 
 export function HotkeySettings({
   hotkeys,
+  activeHistoryName,
   disabled,
   conflicts,
   onChange,
@@ -28,6 +30,19 @@ export function HotkeySettings({
 }: HotkeySettingsProps) {
   return (
     <div className="p-3 flex flex-col gap-2.5">
+      {activeHistoryName ? (
+        <div className="px-2.5 py-1.5 rounded-lg bg-sky-500/15 border border-sky-400/35 text-[11px] text-sky-100 flex items-center justify-between gap-2">
+          <span className="truncate">
+            🕘 Đang lưu bộ phím tắt riêng cho:{' '}
+            <strong className="text-white">{activeHistoryName}</strong>
+          </span>
+        </div>
+      ) : (
+        <div className="px-2.5 py-1.5 rounded-lg bg-slate-800/70 border border-slate-600/35 text-[10px] text-slate-300">
+          💡 Chọn hoặc tạo mục trong tab <b>🕘 Lịch sử</b> để lưu từng bộ phím tắt riêng cho mỗi lịch sử.
+        </div>
+      )}
+
       <div className="flex items-center justify-between text-[11px] text-slate-300">
         <span>Bấm vào chip để gán phím tắt mới (Esc để hủy)</span>
         <button

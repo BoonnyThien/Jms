@@ -46,6 +46,7 @@ interface MacroPanelProps {
   conflicts: HotkeyConflict[];
   history: MacroHistoryItem[];
   activeHistoryId: string | null;
+  historyFilePath: string | null;
   elevationStatus: ElevationStatus | null;
   errorMessage: string | null;
   onDismissError: () => void;
@@ -53,6 +54,9 @@ interface MacroPanelProps {
   onCreateHistory: (name: string) => void;
   onSelectHistory: (id: string) => void;
   onRenameHistory: (id: string, nextName: string) => void;
+  onExportHistoryAll: () => void;
+  onExportHistoryOne: (id: string) => void;
+  onImportHistoryJson: () => void;
   onDeleteHistory: (id: string) => void;
   onPositionChange: (pos: Point2D) => void;
   onToggleCollapsed: () => void;
@@ -141,6 +145,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       conflicts,
       history,
       activeHistoryId,
+      historyFilePath,
       elevationStatus,
       errorMessage,
       onDismissError,
@@ -148,6 +153,9 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       onCreateHistory,
       onSelectHistory,
       onRenameHistory,
+      onExportHistoryAll,
+      onExportHistoryOne,
+      onImportHistoryJson,
       onDeleteHistory,
       onPositionChange,
       onToggleCollapsed,
@@ -614,6 +622,12 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
               {activeTab === 'hotkeys' ? (
                 <HotkeySettings
                   hotkeys={hotkeys}
+                  activeHistoryName={
+                    activeHistoryId
+                      ? (history.find((h) => h.id === activeHistoryId)?.name ??
+                        null)
+                      : null
+                  }
                   disabled={isEditLocked}
                   conflicts={conflicts}
                   onChange={onHotkeysChange}
@@ -623,6 +637,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                 <HistorySettings
                   items={history}
                   activeId={activeHistoryId}
+                  historyFilePath={historyFilePath}
                   disabled={isEditLocked}
                   onCreateNew={(name) => {
                     onCreateHistory(name);
@@ -633,6 +648,9 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                     setActiveTab('steps');
                   }}
                   onRename={onRenameHistory}
+                  onExportAll={onExportHistoryAll}
+                  onExportOne={onExportHistoryOne}
+                  onImportJson={onImportHistoryJson}
                   onDelete={onDeleteHistory}
                 />
               ) : (

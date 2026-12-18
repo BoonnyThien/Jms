@@ -145,6 +145,13 @@ fn save_layout_config(app: AppHandle, layout: LayoutConfig) -> Result<(), String
     storage::save_layout(&app, &layout)
 }
 
+/// Return the storage file path for `app_data_dir()/macro_history.json`.
+#[tauri::command]
+fn get_macro_history_path(app: AppHandle) -> Result<String, String> {
+    let path = storage::macro_history_file_path(&app)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// Load saved macro history presets from `app_data_dir()/macro_history.json`.
 #[tauri::command]
 fn load_macro_history(app: AppHandle) -> Result<Vec<MacroHistoryItem>, String> {
@@ -155,6 +162,124 @@ fn load_macro_history(app: AppHandle) -> Result<Vec<MacroHistoryItem>, String> {
 #[tauri::command]
 fn save_macro_history(app: AppHandle, items: Vec<MacroHistoryItem>) -> Result<(), String> {
     storage::save_macro_history(&app, &items)
+}
+
+/// Prompt the user to export macro history items to a formatted JSON file.
+#[tauri::command]
+async fn export_macro_history(
+    app: AppHandle,
+    items: Vec<MacroHistoryItem>,
+    default_file_name: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let macros_dir = macros_directory(&app)?;
+        let file_name = default_file_name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "macro_history.json".to_string());
+
+        let selected = app
+            .dialog()
+            .file()
+            .set_title("Xuất Lịch sử Macro (JSON)")
+            .set_directory(&macros_dir)
+            .set_file_name(&file_name)
+            .add_filter("JSON Files", &["json"])
+            .blocking_save_file();
+
+        let Some(file_path) = selected else {
+            return Ok(None);
+        };
+
+        let path = file_path
+            .into_path()
+            .map_err(|err| format!("Đường dẫn lưu không hợp lệ: {err}"))?;
+        let content = serde_json::to_string_pretty(&items)
+            .map_err(|err| format!("Không thể chuyển đổi lịch sử sang JSON: {err}"))?;
+        std::fs::write(&path, content)
+            .map_err(|err| format!("Không thể ghi tệp JSON lịch sử: {err}"))?;
+        let saved = path.to_string_lossy().into_owned();
+        logger::append_log(
+            &app,
+            "INFO",
+            &format!("Exported {} macro history item(s) to {saved}", items.len()),
+        );
+        Ok(Some(saved))
+    })
+    .await
+    .map_err(|err| format!("Export macro history task failed: {err}"))?
+}
+
+/// Prompt the user to import macro history items from a JSON file.
+/// Supports `MacroHistoryItem[]`, a single `MacroHistoryItem`, or a raw `MacroStep[]` file.
+#[tauri::command]
+async fn import_macro_history(app: AppHandle) -> Result<Option<Vec<MacroHistoryItem>>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let macros_dir = macros_directory(&app)?;
+        let selected = app
+            .dialog()
+            .file()
+            .set_title("Nhập Lịch sử Macro (JSON)")
+            .set_directory(&macros_dir)
+            .add_filter("JSON Files", &["json"])
+            .blocking_pick_file();
+
+        let Some(file_path) = selected else {
+            return Ok(None);
+        };
+
+        let path = file_path
+            .into_path()
+            .map_err(|err| format!("Đường dẫn tệp không hợp lệ: {err}"))?;
+        let data = std::fs::read_to_string(&path)
+            .map_err(|err| format!("Không thể đọc tệp JSON: {err}"))?;
+
+        let imported: Vec<MacroHistoryItem> =
+            if let Ok(items) = serde_json::from_str::<Vec<MacroHistoryItem>>(&data) {
+                items
+            } else if let Ok(single) = serde_json::from_str::<MacroHistoryItem>(&data) {
+                vec![single]
+            } else if let Ok(raw_steps) = serde_json::from_str::<Vec<MacroStep>>(&data) {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Macro đã nhập")
+                    .to_string();
+                let step_values: Vec<serde_json::Value> = raw_steps
+                    .into_iter()
+                    .filter_map(|s| serde_json::to_value(s).ok())
+                    .collect();
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                vec![MacroHistoryItem {
+                    id: format!("hist_import_{now_ms}"),
+                    name: stem,
+                    steps: step_values,
+                    hotkeys: storage::HotkeyBindings::default(),
+                    updated_at: now_ms,
+                }]
+            } else {
+                return Err(
+                    "Tệp JSON không đúng định dạng lịch sử hoặc danh sách bước macro.".to_string(),
+                );
+            };
+
+        logger::append_log(
+            &app,
+            "INFO",
+            &format!(
+                "Imported {} macro history item(s) from {}",
+                imported.len(),
+                path.display()
+            ),
+        );
+        Ok(Some(imported))
+    })
+    .await
+    .map_err(|err| format!("Import macro history task failed: {err}"))?
 }
 
 /// Load persisted List 1 / List 2 code queue and `initialBatch` snapshot.
@@ -653,8 +778,11 @@ pub fn run() {
             save_app_settings,
             load_layout_config,
             save_layout_config,
+            get_macro_history_path,
             load_macro_history,
             save_macro_history,
+            export_macro_history,
+            import_macro_history,
             load_code_queue_state,
             save_code_queue_state,
             queue_step_back_one,

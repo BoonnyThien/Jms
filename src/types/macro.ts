@@ -142,5 +142,6 @@ export interface MacroHistoryItem {
   id: string;
   name: string;
   steps: MacroStepPayload[];
+  hotkeys: HotkeyBindings;
   updatedAt: number;
 }

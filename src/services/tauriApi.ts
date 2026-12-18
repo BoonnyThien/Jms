@@ -391,18 +391,47 @@ export async function saveLayoutConfig(layout: LayoutConfig): Promise<void> {
   await invoke('save_layout_config', { layout: normalized });
 }
 
+function normalizeHistoryItem(raw: Partial<MacroHistoryItem>): MacroHistoryItem {
+  return {
+    id:
+      typeof raw.id === 'string' && raw.id.trim()
+        ? raw.id
+        : `hist_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name:
+      typeof raw.name === 'string' && raw.name.trim()
+        ? raw.name.trim()
+        : 'Lịch sử',
+    steps: Array.isArray(raw.steps) ? raw.steps : [],
+    hotkeys: {
+      ...DEFAULT_SETTINGS.hotkeys,
+      ...(raw.hotkeys ?? {}),
+    },
+    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+  };
+}
+
+export async function getMacroHistoryPath(): Promise<string> {
+  if (!isTauri()) {
+    return `localStorage (${WEB_HISTORY_KEY})`;
+  }
+  return invoke<string>('get_macro_history_path');
+}
+
 export async function loadMacroHistory(): Promise<MacroHistoryItem[]> {
   if (!isTauri()) {
     try {
       const raw = window.localStorage.getItem(WEB_HISTORY_KEY);
       if (!raw) return [];
       const parsed: unknown = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as MacroHistoryItem[]) : [];
+      return Array.isArray(parsed)
+        ? (parsed as Partial<MacroHistoryItem>[]).map(normalizeHistoryItem)
+        : [];
     } catch {
       return [];
     }
   }
-  return invoke<MacroHistoryItem[]>('load_macro_history');
+  const loaded = await invoke<Partial<MacroHistoryItem>[]>('load_macro_history');
+  return Array.isArray(loaded) ? loaded.map(normalizeHistoryItem) : [];
 }
 
 export async function saveMacroHistory(items: MacroHistoryItem[]): Promise<void> {
@@ -415,6 +444,92 @@ export async function saveMacroHistory(items: MacroHistoryItem[]): Promise<void>
     return;
   }
   await invoke('save_macro_history', { items });
+}
+
+export async function exportMacroHistory(
+  items: MacroHistoryItem[],
+  defaultFileName?: string,
+): Promise<string | null> {
+  const fileName =
+    defaultFileName && defaultFileName.trim()
+      ? defaultFileName.trim()
+      : 'macro_history.json';
+
+  if (!isTauri()) {
+    const json = JSON.stringify(items, null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    link.click();
+    URL.revokeObjectURL(url);
+    return fileName;
+  }
+
+  return invoke<string | null>('export_macro_history', {
+    items,
+    defaultFileName: fileName,
+  });
+}
+
+export async function importMacroHistory(): Promise<MacroHistoryItem[] | null> {
+  if (!isTauri()) {
+    return new Promise((resolve, reject) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = '.json,application/json';
+      input.onchange = async () => {
+        const file = input.files?.[0];
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        try {
+          const text = await file.text();
+          const parsed: unknown = JSON.parse(text);
+          if (Array.isArray(parsed)) {
+            if (parsed.length === 0) {
+              resolve([]);
+              return;
+            }
+            const first = parsed[0] as Record<string, unknown>;
+            if (first && typeof first === 'object' && 'steps' in first) {
+              resolve(
+                (parsed as Partial<MacroHistoryItem>[]).map(normalizeHistoryItem),
+              );
+              return;
+            }
+            const stem = file.name.replace(/\.json$/i, '') || 'Macro đã nhập';
+            resolve([
+              normalizeHistoryItem({
+                name: stem,
+                steps: parsed as MacroStepPayload[],
+              }),
+            ]);
+            return;
+          }
+          if (parsed && typeof parsed === 'object' && 'steps' in parsed) {
+            resolve([normalizeHistoryItem(parsed as Partial<MacroHistoryItem>)]);
+            return;
+          }
+          reject(
+            new Error(
+              'Tệp JSON không đúng định dạng lịch sử hoặc danh sách bước macro.',
+            ),
+          );
+        } catch (err) {
+          reject(err);
+        }
+      };
+      input.click();
+    });
+  }
+
+  const imported = await invoke<Partial<MacroHistoryItem>[] | null>(
+    'import_macro_history',
+  );
+  return imported ? imported.map(normalizeHistoryItem) : null;
 }
 
 export async function loadCodeQueueState(): Promise<CodeQueueState> {

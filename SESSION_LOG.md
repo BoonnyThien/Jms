@@ -172,3 +172,21 @@
   ```bash
   git checkout main && git reset --hard 463c63f
   ```
+
+---
+
+## Phiên #9 — Bộ phím tắt riêng theo từng Lịch sử, Xuất/Nhập JSON & Phát hành Tag `v3.1.3` (`DONE`)
+* **Thời gian:** `2026-12-18 20:28 (+07:00)`
+* **Nhánh:** `main`
+* **Rollback To (Trước phiên):** `9b6e297` (`v3.1.2`)
+* **Checkpoint (Code):** `e6a58c4`
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * **Bộ phím tắt riêng cho từng Lịch sử (`HotkeyBindings` per history):** Mở rộng `MacroHistoryItem` tại `src-tauri/src/storage.rs`, `src/types/macro.ts`, `src/services/tauriApi.ts` lưu kèm trọn bộ `hotkeys`; đồng bộ 2 chiều giữa tab `⌨ Phím tắt` (`HotkeySettings.tsx`) và mục Lịch sử đang chọn trong `App.tsx` (chuyển lịch sử tự đổi toàn bộ phím tắt, sửa phím tắt tự lưu riêng cho lịch sử đang chọn).
+  * **Xuất / Nhập JSON & Hiển thị tệp lưu lịch sử:** Thêm 3 command Rust `get_macro_history_path`, `export_macro_history`, `import_macro_history` trong `src-tauri/src/lib.rs` (hỗ trợ xuất toàn bộ hoặc từng lịch sử kèm phím tắt và nhập lại từ `.json` hoặc `macro.json` cũ) cùng giao diện `💾 Xuất JSON` / `📂 Nhập JSON` trong `src/components/HistorySettings.tsx`.
+  * **Phát hành `v3.1.3`:** Đồng bộ nâng phiên bản `3.1.3` tại `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json` và đẩy tag `v3.1.3` kích hoạt `.github/workflows/release.yml`.
+* **Kiểm tra:** `npm run build` (`48 modules`), `cargo clippy -- -D warnings`, `cargo test --lib` (`5/5 PASS`) đạt `0` lỗi.
+* **Lệnh khôi phục về `v3.1.2` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard 9b6e297
+  ```

@@ -193,10 +193,11 @@
 
 ---
 
-## Phiên #10 — Cắt Text màn hình (OCR kiểu Feishu), Sửa layout Phím tắt Mini & Drag-and-Drop Lịch sử (`DONE`)
-* **Thời gian:** `2026-12-19 22:26 (+07:00)`
+## Phiên #10 — Cắt Text màn hình (OCR kiểu Feishu), Sửa layout Phím tắt Mini, Drag-and-Drop Lịch sử & Phát hành Tag `v3.1.4` (`DONE`)
+* **Thời gian:** `2026-12-19 22:34 (+07:00)`
 * **Nhánh:** `main`
 * **Rollback To (Trước phiên):** `f6e39bf` (`v3.1.3`)
+* **Checkpoint (Code):** `01c8752`
 * **Trạng thái hiện tại:** `DONE`
 * **Tóm tắt thay đổi:**
   * **Cắt Text màn hình kiểu Feishu kèm phím tắt toàn cục (`snipText`, mặc định `Ctrl+Shift+X`):**

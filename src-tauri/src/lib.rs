@@ -1,5 +1,6 @@
 mod input;
 mod logger;
+mod ocr;
 mod platform;
 mod playback;
 mod storage;
@@ -76,6 +77,16 @@ fn emit_queue_snapshot(app: &AppHandle, queue: &CodeQueueState, active_code: Opt
 #[tauri::command]
 fn set_click_through(window: WebviewWindow, ignore: bool) -> Result<(), String> {
     set_window_click_through(&window, ignore)
+}
+
+/// Immediately disable click-through and focus the overlay so screen text snipping
+/// captures mouse drag and Escape even when triggered globally while another app is focused
+/// or when the Macro panel is hidden.
+#[tauri::command]
+fn begin_text_snip(window: WebviewWindow) -> Result<(), String> {
+    set_window_click_through(&window, false)?;
+    let _ = window.set_focus();
+    Ok(())
 }
 
 /// Return cursor coordinates in logical pixels relative to the overlay viewport.
@@ -678,6 +689,64 @@ fn stop_playback(
     Ok(was_active)
 }
 
+/// Capture a logical viewport rectangle from the screen and extract text using native OS OCR.
+#[tauri::command]
+async fn capture_screen_text(
+    app: AppHandle,
+    window: WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    language: Option<String>,
+) -> Result<ocr::OcrCaptureResult, String> {
+    let origin = window
+        .inner_position()
+        .or_else(|_| window.outer_position())
+        .map_err(|err| format!("Failed to read window position: {err}"))?;
+    let scale = window
+        .scale_factor()
+        .map_err(|err| format!("Failed to read window scale factor: {err}"))?;
+    let safe_scale = if scale > 0.0 { scale } else { 1.0 };
+
+    let phys_x = (origin.x as f64 + x * safe_scale).round() as i32;
+    let phys_y = (origin.y as f64 + y * safe_scale).round() as i32;
+    let phys_w = (width * safe_scale).round().max(1.0) as i32;
+    let phys_h = (height * safe_scale).round().max(1.0) as i32;
+    let lang_for_task = language.clone();
+
+    logger::append_log(
+        &app,
+        "INFO",
+        &format!(
+            "OCR capture requested at ({phys_x}, {phys_y}, {phys_w}x{phys_h}, lang={})",
+            language.as_deref().unwrap_or("auto")
+        ),
+    );
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        ocr::capture_region_text(phys_x, phys_y, phys_w, phys_h, lang_for_task.as_deref())
+    })
+    .await
+    .map_err(|err| format!("OCR task failed: {err}"))?;
+
+    match &result {
+        Ok(res) => logger::append_log(
+            &app,
+            "INFO",
+            &format!(
+                "OCR capture succeeded ({} chars, {} lines, lang={})",
+                res.text.chars().count(),
+                res.lines.len(),
+                res.language
+            ),
+        ),
+        Err(err) => logger::append_log(&app, "ERROR", &format!("OCR capture failed: {err}")),
+    }
+
+    result
+}
+
 /// Prompt the user to save a macro sequence as formatted JSON.
 #[tauri::command]
 async fn save_macro(app: AppHandle, steps: Vec<MacroStep>) -> Result<Option<String>, String> {
@@ -770,6 +839,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             set_click_through,
+            begin_text_snip,
             get_cursor_viewport_pos,
             get_log_file_path,
             get_elevation_status,
@@ -796,6 +866,7 @@ pub fn run() {
             pause_playback,
             resume_playback,
             stop_playback,
+            capture_screen_text,
             save_macro,
             load_macro
         ]);

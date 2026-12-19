@@ -54,9 +54,11 @@ interface MacroPanelProps {
   onCreateHistory: (name: string) => void;
   onSelectHistory: (id: string) => void;
   onRenameHistory: (id: string, nextName: string) => void;
+  onReorderHistory: (fromIndex: number, toIndex: number) => void;
   onExportHistoryAll: () => void;
   onExportHistoryOne: (id: string) => void;
   onImportHistoryJson: () => void;
+  onImportHistoryItems: (items: MacroHistoryItem[]) => void;
   onDeleteHistory: (id: string) => void;
   onPositionChange: (pos: Point2D) => void;
   onToggleCollapsed: () => void;
@@ -153,9 +155,11 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
       onCreateHistory,
       onSelectHistory,
       onRenameHistory,
+      onReorderHistory,
       onExportHistoryAll,
       onExportHistoryOne,
       onImportHistoryJson,
+      onImportHistoryItems,
       onDeleteHistory,
       onPositionChange,
       onToggleCollapsed,
@@ -535,11 +539,11 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
           </div>
 
           {!isCollapsed && (
-            <div className="flex flex-col overflow-hidden flex-1">
+            <div className="flex flex-col overflow-hidden flex-1 min-h-0">
               {/* ═══════ TABS ═══════ */}
               <div
                 className={[
-                  'flex items-center justify-between border-b border-slate-700/45 flex-shrink-0',
+                  'flex items-center justify-between gap-1 border-b border-slate-700/45 flex-shrink-0',
                   isMinimal ? 'px-2 pt-1.5 pb-1' : 'px-3 pt-2 pb-1.5',
                 ].join(' ')}
               >
@@ -628,6 +632,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                         null)
                       : null
                   }
+                  uiSize={uiSize}
                   disabled={isEditLocked}
                   conflicts={conflicts}
                   onChange={onHotkeysChange}
@@ -638,6 +643,7 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                   items={history}
                   activeId={activeHistoryId}
                   historyFilePath={historyFilePath}
+                  uiSize={uiSize}
                   disabled={isEditLocked}
                   onCreateNew={(name) => {
                     onCreateHistory(name);
@@ -648,9 +654,12 @@ export const MacroPanel = forwardRef<HTMLDivElement, MacroPanelProps>(
                     setActiveTab('steps');
                   }}
                   onRename={onRenameHistory}
+                  onReorder={onReorderHistory}
                   onExportAll={onExportHistoryAll}
                   onExportOne={onExportHistoryOne}
                   onImportJson={onImportHistoryJson}
+                  onImportDroppedItems={onImportHistoryItems}
+                  onDraggingChange={onDraggingChange}
                   onDelete={onDeleteHistory}
                 />
               ) : (

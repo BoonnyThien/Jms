@@ -22,6 +22,7 @@ interface FloatingControlsProps {
   hiddenButtons: ToolbarButtonId[];
   runMode: RunMode;
   isRecording: boolean;
+  isSnipping: boolean;
   playbackStatus: PlaybackStatus;
   hasSteps: boolean;
   panelOpen: boolean;
@@ -33,6 +34,7 @@ interface FloatingControlsProps {
     toggleMode: string;
     emergencyStop: string;
     toggleGhost: string;
+    snipText: string;
   };
   onPositionChange: (pos: Point2D) => void;
   onDraggingChange: (dragging: boolean) => void;
@@ -50,6 +52,7 @@ interface FloatingControlsProps {
   onToggleRecord: () => void;
   onPlayOrPause: () => void;
   onStopPlayback: () => void;
+  onStartTextSnip: () => void;
   onQuickReset: () => void;
 }
 
@@ -58,6 +61,7 @@ const BUTTON_LABELS: Record<ToolbarButtonId, string> = {
   play: 'Phát / Tạm dừng',
   record: 'Ghi tọa độ',
   list: 'List 12 số',
+  snip: 'Cắt text (OCR)',
   reset: 'Reset lô mã',
 };
 
@@ -75,6 +79,7 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
       hiddenButtons,
       runMode,
       isRecording,
+      isSnipping,
       playbackStatus,
       hasSteps,
       panelOpen,
@@ -98,6 +103,7 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
       onToggleRecord,
       onPlayOrPause,
       onStopPlayback,
+      onStartTextSnip,
       onQuickReset,
     },
     forwardedRef,
@@ -406,6 +412,30 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
           >
             <span>📑</span>
             <span>List ({list1Count})</span>
+          </button>
+        );
+      } else if (id === 'snip') {
+        const disabled = isRecording || isPlaying;
+        buttonNode = (
+          <button
+            type="button"
+            onClick={() => {
+              if (!customizeOpen) onStartTextSnip();
+            }}
+            disabled={!customizeOpen && disabled}
+            className={[
+              `ctrl-btn flex items-center gap-1 ${pillPadding} rounded-full font-semibold ${btnWidthClass}`,
+              isSnipping
+                ? 'bg-sky-500/35 text-sky-100 border border-sky-400/60'
+                : disabled
+                  ? 'bg-slate-900/60 text-slate-500 cursor-not-allowed'
+                  : 'bg-sky-500/20 text-sky-100 hover:bg-sky-500/32 border border-sky-400/35',
+            ].join(' ')}
+            title={`Cắt vùng màn hình để trích xuất chữ (${hotkeysSummary.snipText || 'Chưa gán phím'})`}
+            aria-label="Cắt text trên màn hình"
+          >
+            <span>✂</span>
+            <span>Cắt text</span>
           </button>
         );
       } else if (id === 'reset') {

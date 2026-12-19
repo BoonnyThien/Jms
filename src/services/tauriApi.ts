@@ -15,6 +15,7 @@ import type {
   LayoutConfig,
   MacroHistoryItem,
   MacroStepPayload,
+  OcrCaptureResult,
   PasteMode,
   PlaybackDoneEvent,
   PlaybackErrorEvent,
@@ -32,6 +33,7 @@ export const DEFAULT_TOOLBAR_ORDER: ToolbarButtonId[] = [
   'play',
   'record',
   'list',
+  'snip',
   'reset',
 ];
 
@@ -49,6 +51,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     toggleMode: 'F6',
     pasteNext: 'F10',
     toggleGhost: 'Ctrl+Shift+G',
+    snipText: 'Ctrl+Shift+X',
   },
 };
 
@@ -303,6 +306,15 @@ export async function subscribePlaybackEvents(
 export async function setClickThrough(ignore: boolean): Promise<void> {
   if (!isTauri()) return;
   await invoke('set_click_through', { ignore });
+}
+
+export async function beginTextSnip(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invoke('begin_text_snip');
+  } catch {
+    await invoke('set_click_through', { ignore: false });
+  }
 }
 
 export async function getCursorViewportPos(): Promise<ViewportPoint> {
@@ -762,6 +774,43 @@ export async function copyTextToClipboard(text: string): Promise<void> {
     return;
   }
   await writeClipboardText(text);
+}
+
+export async function captureScreenText(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  language?: string,
+): Promise<OcrCaptureResult> {
+  if (!isTauri()) {
+    return {
+      text: `Demo OCR (${Math.round(width)}×${Math.round(height)})\n123456789012`,
+      lines: [
+        `Demo OCR (${Math.round(width)}×${Math.round(height)})`,
+        '123456789012',
+      ],
+      language: language || 'web-preview',
+      availableLanguages: ['en-US', 'vi-VN', 'zh-Hans-CN'],
+    };
+  }
+  try {
+    return await invoke<OcrCaptureResult>('capture_screen_text', {
+      x,
+      y,
+      width,
+      height,
+      language: language ?? null,
+    });
+  } catch (err) {
+    const raw = String(err);
+    if (raw.includes('capture_screen_text not found')) {
+      throw new Error(
+        'Backend ứng dụng đang chạy bản build cũ chưa có lệnh cắt text. Hãy tắt hẳn app rồi chạy lại `npm run tauri dev` (hoặc build bản mới).',
+      );
+    }
+    throw err;
+  }
 }
 
 export async function executeSequence(

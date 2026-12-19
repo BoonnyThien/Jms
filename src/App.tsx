@@ -2,10 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FloatingCodeList } from './components/FloatingCodeList';
 import { FloatingControls } from './components/FloatingControls';
 import { MacroPanel, toExportSteps } from './components/MacroPanel';
+import { TextSnipOverlay, TextSnipResultCard } from './components/TextSnipOverlay';
 import {
   DEFAULT_LAYOUT,
   DEFAULT_SETTINGS,
+  beginTextSnip,
   bindGlobalShortcut,
+  captureScreenText,
+  copyTextToClipboard,
   executeSequence,
   exportMacroHistory,
   getCursorViewportPos,
@@ -50,6 +54,7 @@ import type {
   PlaybackStatus,
   Point2D,
   SnapGuideLines,
+  SnipRect,
   StepAction,
   ToolbarButtonId,
 } from './types/macro';
@@ -62,6 +67,15 @@ interface Ripple {
   id: number;
   x: number;
   y: number;
+}
+
+interface SnipResultState {
+  text: string;
+  language: string;
+  availableLanguages: string[];
+  rect: SnipRect;
+  anchor: Point2D;
+  autoCopied: boolean;
 }
 
 const STEP_LABELS: Record<StepAction, string> = {
@@ -78,8 +92,10 @@ export default function App() {
   const fabRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const codeListRef = useRef<HTMLDivElement>(null);
+  const snipResultRef = useRef<HTMLDivElement>(null);
   const nextStepIdRef = useRef(1);
   const nextRippleIdRef = useRef(1);
+  const snipRequestIdRef = useRef(0);
   const lastIgnoreRef = useRef<boolean | null>(null);
   const isDraggingRef = useRef(false);
   const activeRunIdRef = useRef(0);
@@ -108,11 +124,17 @@ export default function App() {
   const [ripples, setRipples] = useState<Ripple[]>([]);
   const [snapGuides, setSnapGuides] = useState<SnapGuideLines | null>(null);
   const [capturingKeysCount, setCapturingKeysCount] = useState(0);
+  const [snipPhase, setSnipPhase] = useState<'idle' | 'selecting' | 'capturing'>('idle');
+  const [capturingRect, setCapturingRect] = useState<SnipRect | null>(null);
+  const [snipResult, setSnipResult] = useState<SnipResultState | null>(null);
+  const [ocrLanguage, setOcrLanguage] = useState<string>('auto');
+  const [isRescanningOcr, setIsRescanningOcr] = useState(false);
 
   const isRunning = playbackStatus === 'running';
   const isPaused = playbackStatus === 'paused';
   const isBusy = isRunning || isPaused;
   const isCapturingKey = capturingKeysCount > 0;
+  const isSnipping = snipPhase !== 'idle';
 
   const hotkeyConflicts = useMemo(
     () => detectHotkeyMacroConflicts(settings.hotkeys, steps),
@@ -279,8 +301,8 @@ export default function App() {
 
     let cancelled = false;
 
-    const updateClickThrough = async (ignore: boolean) => {
-      if (lastIgnoreRef.current === ignore) return;
+    const updateClickThrough = async (ignore: boolean, force = false) => {
+      if (!force && lastIgnoreRef.current === ignore) return;
       lastIgnoreRef.current = ignore;
       try {
         await setClickThrough(ignore);
@@ -290,9 +312,26 @@ export default function App() {
     };
 
     if (isRecording) {
-      void updateClickThrough(false);
+      void updateClickThrough(false, true);
       return () => {
         cancelled = true;
+      };
+    }
+
+    if (snipPhase === 'selecting') {
+      lastIgnoreRef.current = false;
+      void beginTextSnip();
+      return () => {
+        cancelled = true;
+        lastIgnoreRef.current = null;
+      };
+    }
+
+    if (snipPhase === 'capturing') {
+      void updateClickThrough(true, true);
+      return () => {
+        cancelled = true;
+        lastIgnoreRef.current = null;
       };
     }
 
@@ -303,10 +342,22 @@ export default function App() {
         return;
       }
 
+      const keyMenuEl = document.querySelector<HTMLDivElement>(
+        '[data-key-combo-menu="true"]',
+      );
+
       const targets = (
-        isRunning || layout.ghostMode
+        isRunning
           ? [fabRef.current]
-          : [fabRef.current, panelRef.current, codeListRef.current]
+          : layout.ghostMode
+            ? [fabRef.current, snipResultRef.current, keyMenuEl]
+            : [
+                fabRef.current,
+                panelRef.current,
+                codeListRef.current,
+                snipResultRef.current,
+                keyMenuEl,
+              ]
       ).filter((el): el is HTMLDivElement => el !== null);
 
       if (targets.length === 0) {
@@ -348,6 +399,9 @@ export default function App() {
     isRecording,
     isRunning,
     isPaused,
+    isCapturingKey,
+    snipPhase,
+    snipResult,
     layout.ghostMode,
     layout.panelOpen,
     layout.codeListOpen,
@@ -576,6 +630,102 @@ export default function App() {
     }));
   }, [updateLayout]);
 
+  const handleCancelTextSnip = useCallback(() => {
+    snipRequestIdRef.current += 1;
+    setSnipPhase('idle');
+    setCapturingRect(null);
+  }, []);
+
+  const handleStartTextSnip = useCallback(() => {
+    if (isRecording || isRunning) return;
+    if (snipPhase === 'selecting') {
+      handleCancelTextSnip();
+      return;
+    }
+    if (snipPhase === 'capturing') return;
+    setErrorMessage(null);
+    setSnipResult(null);
+    setCapturingRect(null);
+    lastIgnoreRef.current = null;
+    void beginTextSnip();
+    setSnipPhase('selecting');
+  }, [isRecording, isRunning, snipPhase, handleCancelTextSnip]);
+
+  const handleSnipRegionSelected = useCallback(
+    async (rect: SnipRect, langOverride?: string) => {
+      const requestId = ++snipRequestIdRef.current;
+      const targetLang = langOverride ?? ocrLanguage;
+      setCapturingRect(rect);
+      setSnipPhase('capturing');
+
+      // Wait two animation frames + brief settle delay so overlay pixels clear before OS screen capture
+      await new Promise<void>((resolve) => {
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            window.setTimeout(resolve, 45);
+          });
+        });
+      });
+
+      if (snipRequestIdRef.current !== requestId) return;
+
+      try {
+        const result = await captureScreenText(
+          rect.x,
+          rect.y,
+          rect.width,
+          rect.height,
+          targetLang,
+        );
+        if (snipRequestIdRef.current !== requestId) return;
+
+        let autoCopied = false;
+        if (result.text.trim().length > 0) {
+          try {
+            await copyTextToClipboard(result.text);
+            autoCopied = true;
+          } catch {
+            // Clipboard write failure shouldn't block showing OCR result
+          }
+        }
+
+        setSnipResult({
+          text: result.text,
+          language: result.language,
+          availableLanguages: result.availableLanguages ?? [],
+          rect,
+          anchor: {
+            x: rect.x,
+            y: rect.y + rect.height + 12,
+          },
+          autoCopied,
+        });
+      } catch (err) {
+        if (snipRequestIdRef.current === requestId) {
+          setErrorMessage(String(err));
+        }
+      } finally {
+        if (snipRequestIdRef.current === requestId) {
+          setSnipPhase('idle');
+          setCapturingRect(null);
+          setIsRescanningOcr(false);
+        }
+      }
+    },
+    [ocrLanguage],
+  );
+
+  const handleChangeOcrLanguage = useCallback(
+    (nextLang: string) => {
+      setOcrLanguage(nextLang);
+      if (snipResult) {
+        setIsRescanningOcr(true);
+        void handleSnipRegionSelected(snipResult.rect, nextLang);
+      }
+    },
+    [snipResult, handleSnipRegionSelected],
+  );
+
   // Keep latest handlers for global shortcuts
   const shortcutHandlersRef = useRef({
     playPause: () => {},
@@ -584,12 +734,14 @@ export default function App() {
     toggleMode: () => {},
     pasteNext: () => {},
     toggleGhost: () => {},
+    snipText: () => {},
   });
 
   useEffect(() => {
     shortcutHandlersRef.current = {
       playPause: () => void handlePauseOrResume(),
       emergencyStop: () => {
+        if (isSnipping) handleCancelTextSnip();
         if (isRecording) void handleStopRecording();
         if (isBusy) void handleStopPlayback();
       },
@@ -597,6 +749,7 @@ export default function App() {
       toggleMode: () => handleToggleMode(),
       pasteNext: () => void handleManualPasteNext(),
       toggleGhost: () => handleToggleGhostMode(),
+      snipText: () => handleStartTextSnip(),
     };
   }, [
     handlePauseOrResume,
@@ -606,8 +759,11 @@ export default function App() {
     handleToggleMode,
     handleManualPasteNext,
     handleToggleGhostMode,
+    handleStartTextSnip,
+    handleCancelTextSnip,
     isRecording,
     isBusy,
+    isSnipping,
   ]);
 
   // Register custom global shortcuts; temporarily disable playPause while RUNNING
@@ -652,6 +808,9 @@ export default function App() {
         } else if (matchesAccelerator(event, hotkeys.toggleGhost)) {
           event.preventDefault();
           shortcutHandlersRef.current.toggleGhost();
+        } else if (matchesAccelerator(event, hotkeys.snipText)) {
+          event.preventDefault();
+          shortcutHandlersRef.current.snipText();
         }
       };
 
@@ -697,6 +856,10 @@ export default function App() {
         pairs.push([
           hotkeys.pasteNext,
           () => shortcutHandlersRef.current.pasteNext(),
+        ]);
+        pairs.push([
+          hotkeys.snipText,
+          () => shortcutHandlersRef.current.snipText(),
         ]);
       }
 
@@ -1012,6 +1175,52 @@ export default function App() {
     });
   }, []);
 
+  const handleReorderHistory = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      setMacroHistory((prev) => {
+        if (
+          fromIndex < 0 ||
+          fromIndex >= prev.length ||
+          toIndex < 0 ||
+          toIndex >= prev.length ||
+          fromIndex === toIndex
+        ) {
+          return prev;
+        }
+        const next = [...prev];
+        const [moved] = next.splice(fromIndex, 1);
+        next.splice(toIndex, 0, moved);
+        void saveMacroHistory(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleImportHistoryItems = useCallback(
+    (imported: MacroHistoryItem[]) => {
+      if (imported.length === 0) return;
+      setMacroHistory((prev) => {
+        const existingIds = new Set(prev.map((item) => item.id));
+        const normalizedImported = imported.map((item, idx) => {
+          const nextId = existingIds.has(item.id)
+            ? `hist_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`
+            : item.id;
+          existingIds.add(nextId);
+          return {
+            ...item,
+            id: nextId,
+            updatedAt: Date.now(),
+          };
+        });
+        const next = [...normalizedImported, ...prev];
+        void saveMacroHistory(next);
+        return next;
+      });
+    },
+    [],
+  );
+
   const handleExportHistoryAll = useCallback(async () => {
     setErrorMessage(null);
     try {
@@ -1045,27 +1254,11 @@ export default function App() {
     try {
       const imported = await importMacroHistory();
       if (!imported || imported.length === 0) return;
-      setMacroHistory((prev) => {
-        const existingIds = new Set(prev.map((item) => item.id));
-        const normalizedImported = imported.map((item, idx) => {
-          const nextId = existingIds.has(item.id)
-            ? `hist_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`
-            : item.id;
-          existingIds.add(nextId);
-          return {
-            ...item,
-            id: nextId,
-            updatedAt: Date.now(),
-          };
-        });
-        const next = [...normalizedImported, ...prev];
-        void saveMacroHistory(next);
-        return next;
-      });
+      handleImportHistoryItems(imported);
     } catch (err) {
       setErrorMessage(String(err));
     }
-  }, []);
+  }, [handleImportHistoryItems]);
 
   const handleDeleteHistory = useCallback((id: string) => {
     setMacroHistory((prev) => {
@@ -1079,6 +1272,18 @@ export default function App() {
   const syncCodeQueue = (nextQueue: CodeQueueState) => {
     setCodeQueue(nextQueue);
     void saveCodeQueueState(nextQueue);
+  };
+
+  const handleAppendCodesToList1 = (codes: string[]) => {
+    if (codes.length === 0) return;
+    const nextList1 = [...codeQueue.list1, ...codes];
+    syncCodeQueue({
+      list1: nextList1,
+      list2: codeQueue.list2,
+      initialBatch:
+        codeQueue.list2.length === 0 ? [...nextList1] : codeQueue.initialBatch,
+    });
+    updateLayout((prev) => ({ ...prev, codeListOpen: true }));
   };
 
   const handleToggleButtonVisibility = (id: ToolbarButtonId) => {
@@ -1129,81 +1334,115 @@ export default function App() {
         </div>
       )}
 
+      {snipPhase !== 'idle' && (
+        <TextSnipOverlay
+          phase={snipPhase}
+          capturingRect={capturingRect}
+          hotkeyLabel={settings.hotkeys.snipText}
+          onRegionSelected={(rect) => void handleSnipRegionSelected(rect)}
+          onCancel={handleCancelTextSnip}
+        />
+      )}
+
+      {snipPhase === 'idle' && snipResult && (
+        <TextSnipResultCard
+          ref={snipResultRef}
+          initialText={snipResult.text}
+          language={snipResult.language}
+          availableLanguages={snipResult.availableLanguages}
+          selectedLanguage={ocrLanguage}
+          isRescanning={isRescanningOcr}
+          anchor={snipResult.anchor}
+          autoCopied={snipResult.autoCopied}
+          onCopy={copyTextToClipboard}
+          onChangeLanguage={handleChangeOcrLanguage}
+          onAppendCodesToList1={handleAppendCodesToList1}
+          onSnipAgain={handleStartTextSnip}
+          onDraggingChange={handleDraggingChange}
+          onClose={() => setSnipResult(null)}
+        />
+      )}
+
       {/* ═══════ FLOATING CONTROLS (FAB / TOOLBAR) ═══════ */}
-      <FloatingControls
-        ref={fabRef}
-        pos={layout.fabPos}
-        peerRefs={[panelRef, codeListRef]}
-        snapEnabled={layout.snapEnabled}
-        uiSize={layout.uiSize}
-        ghostMode={layout.ghostMode}
-        compact={layout.fabCompact}
-        orientation={layout.fabOrientation}
-        toolbarOrder={layout.toolbarOrder}
-        hiddenButtons={layout.hiddenButtons}
-        runMode={settings.runMode}
-        isRecording={isRecording}
-        playbackStatus={playbackStatus}
-        hasSteps={steps.length > 0}
-        panelOpen={layout.panelOpen}
-        listOpen={layout.codeListOpen}
-        list1Count={codeQueue.list1.length}
-        hasBatchCodes={
-          codeQueue.list1.length > 0 ||
-          codeQueue.list2.length > 0 ||
-          codeQueue.initialBatch.length > 0
-        }
-        hotkeysSummary={{
-          playPause: settings.hotkeys.playPause,
-          toggleMode: settings.hotkeys.toggleMode,
-          emergencyStop: settings.hotkeys.emergencyStop,
-          toggleGhost: settings.hotkeys.toggleGhost,
-        }}
-        onPositionChange={(fabPos: Point2D) =>
-          updateLayout((prev) => ({ ...prev, fabPos }))
-        }
-        onDraggingChange={handleDraggingChange}
-        onSnapGuidesChange={setSnapGuides}
-        onToggleCompact={() =>
-          updateLayout((prev) => ({
-            ...prev,
-            fabCompact: !prev.fabCompact,
-          }))
-        }
-        onToggleOrientation={() =>
-          updateLayout((prev) => ({
-            ...prev,
-            fabOrientation:
-              prev.fabOrientation === 'horizontal' ? 'vertical' : 'horizontal',
-          }))
-        }
-        onToggleSnap={(snapEnabled) =>
-          updateLayout((prev) => ({ ...prev, snapEnabled }))
-        }
-        onToggleUiSize={handleToggleUiSize}
-        onToggleGhostMode={handleToggleGhostMode}
-        onToolbarOrderChange={(toolbarOrder) =>
-          updateLayout((prev) => ({ ...prev, toolbarOrder }))
-        }
-        onToggleButtonVisibility={handleToggleButtonVisibility}
-        onToggleMode={handleToggleMode}
-        onTogglePanel={() =>
-          updateLayout((prev) => ({ ...prev, panelOpen: !prev.panelOpen }))
-        }
-        onToggleList={() =>
-          updateLayout((prev) => ({
-            ...prev,
-            codeListOpen: !prev.codeListOpen,
-          }))
-        }
-        onToggleRecord={handleToggleRecord}
-        onPlayOrPause={() => void handlePauseOrResume()}
-        onStopPlayback={() => void handleStopPlayback()}
-        onQuickReset={() => void handleResetFullBatch()}
-      />
+      {!isSnipping && (
+        <FloatingControls
+          ref={fabRef}
+          pos={layout.fabPos}
+          peerRefs={[panelRef, codeListRef]}
+          snapEnabled={layout.snapEnabled}
+          uiSize={layout.uiSize}
+          ghostMode={layout.ghostMode}
+          compact={layout.fabCompact}
+          orientation={layout.fabOrientation}
+          toolbarOrder={layout.toolbarOrder}
+          hiddenButtons={layout.hiddenButtons}
+          runMode={settings.runMode}
+          isRecording={isRecording}
+          isSnipping={isSnipping}
+          playbackStatus={playbackStatus}
+          hasSteps={steps.length > 0}
+          panelOpen={layout.panelOpen}
+          listOpen={layout.codeListOpen}
+          list1Count={codeQueue.list1.length}
+          hasBatchCodes={
+            codeQueue.list1.length > 0 ||
+            codeQueue.list2.length > 0 ||
+            codeQueue.initialBatch.length > 0
+          }
+          hotkeysSummary={{
+            playPause: settings.hotkeys.playPause,
+            toggleMode: settings.hotkeys.toggleMode,
+            emergencyStop: settings.hotkeys.emergencyStop,
+            toggleGhost: settings.hotkeys.toggleGhost,
+            snipText: settings.hotkeys.snipText,
+          }}
+          onPositionChange={(fabPos: Point2D) =>
+            updateLayout((prev) => ({ ...prev, fabPos }))
+          }
+          onDraggingChange={handleDraggingChange}
+          onSnapGuidesChange={setSnapGuides}
+          onToggleCompact={() =>
+            updateLayout((prev) => ({
+              ...prev,
+              fabCompact: !prev.fabCompact,
+            }))
+          }
+          onToggleOrientation={() =>
+            updateLayout((prev) => ({
+              ...prev,
+              fabOrientation:
+                prev.fabOrientation === 'horizontal' ? 'vertical' : 'horizontal',
+            }))
+          }
+          onToggleSnap={(snapEnabled) =>
+            updateLayout((prev) => ({ ...prev, snapEnabled }))
+          }
+          onToggleUiSize={handleToggleUiSize}
+          onToggleGhostMode={handleToggleGhostMode}
+          onToolbarOrderChange={(toolbarOrder) =>
+            updateLayout((prev) => ({ ...prev, toolbarOrder }))
+          }
+          onToggleButtonVisibility={handleToggleButtonVisibility}
+          onToggleMode={handleToggleMode}
+          onTogglePanel={() =>
+            updateLayout((prev) => ({ ...prev, panelOpen: !prev.panelOpen }))
+          }
+          onToggleList={() =>
+            updateLayout((prev) => ({
+              ...prev,
+              codeListOpen: !prev.codeListOpen,
+            }))
+          }
+          onToggleRecord={handleToggleRecord}
+          onPlayOrPause={() => void handlePauseOrResume()}
+          onStopPlayback={() => void handleStopPlayback()}
+          onStartTextSnip={handleStartTextSnip}
+          onQuickReset={() => void handleResetFullBatch()}
+        />
+      )}
 
       {/* ═══════ FLOATING 12-DIGIT CODE LIST ═══════ */}
-      {layout.codeListOpen && (
+      {!isSnipping && layout.codeListOpen && (
         <FloatingCodeList
           ref={codeListRef}
           pos={layout.codeListPos}
@@ -1254,7 +1493,7 @@ export default function App() {
       )}
 
       {/* ═══════ MAIN MACRO & HOTKEY PANEL ═══════ */}
-      {layout.panelOpen && (
+      {!isSnipping && layout.panelOpen && (
         <MacroPanel
           ref={panelRef}
           pos={layout.panelPos}
@@ -1281,9 +1520,11 @@ export default function App() {
           onCreateHistory={handleCreateHistory}
           onSelectHistory={handleSelectHistory}
           onRenameHistory={handleRenameHistory}
+          onReorderHistory={handleReorderHistory}
           onExportHistoryAll={() => void handleExportHistoryAll()}
           onExportHistoryOne={(id) => void handleExportHistoryOne(id)}
           onImportHistoryJson={() => void handleImportHistoryJson()}
+          onImportHistoryItems={handleImportHistoryItems}
           onDeleteHistory={handleDeleteHistory}
           onPositionChange={(panelPos: Point2D) =>
             updateLayout((prev) => ({ ...prev, panelPos }))

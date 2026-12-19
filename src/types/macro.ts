@@ -16,7 +16,7 @@ export type FabOrientation = 'horizontal' | 'vertical';
 
 export type UiSizeMode = 'standard' | 'minimal';
 
-export type ToolbarButtonId = 'mode' | 'play' | 'record' | 'list' | 'reset';
+export type ToolbarButtonId = 'mode' | 'play' | 'record' | 'list' | 'snip' | 'reset';
 
 export interface MacroStepPayload {
   step: number;
@@ -81,6 +81,21 @@ export interface HotkeyBindings {
   toggleMode: string;
   pasteNext: string;
   toggleGhost: string;
+  snipText: string;
+}
+
+export interface SnipRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OcrCaptureResult {
+  text: string;
+  lines: string[];
+  language: string;
+  availableLanguages: string[];
 }
 
 export interface AppSettings {

@@ -190,3 +190,26 @@
   ```bash
   git checkout main && git reset --hard 9b6e297
   ```
+
+---
+
+## Phiên #10 — Cắt Text màn hình (OCR kiểu Feishu), Sửa layout Phím tắt Mini & Drag-and-Drop Lịch sử (`DONE`)
+* **Thời gian:** `2026-12-19 22:26 (+07:00)`
+* **Nhánh:** `main`
+* **Rollback To (Trước phiên):** `f6e39bf` (`v3.1.3`)
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * **Cắt Text màn hình kiểu Feishu kèm phím tắt toàn cục (`snipText`, mặc định `Ctrl+Shift+X`):**
+    * Tạo `src-tauri/src/ocr.rs` chụp mọi lớp cửa sổ màn hình bằng Win32 `BitBlt(SRCCOPY | CAPTUREBLT)` chuẩn DPI (`PerMonitorAwareV2`), tiền xử lý đa lượt (tự đo độ sáng nền, phóng to 2×–3×, đảo màu & kéo giãn tương phản cao cho Dark Mode/chữ màu/chữ mờ), nhận diện bằng `Windows.Media.Ocr` hỗ trợ đa ngôn ngữ (kèm nhánh fallback Linux `grim`/`import`/`scrot` + `tesseract`).
+    * Thêm command `capture_screen_text` và `begin_text_snip` (tắt xuyên chuột + `set_focus()` để cắt được ở bất kỳ đâu kể cả khi chuột ngoài panel hoặc đã tắt panel) trong `src-tauri/src/lib.rs`, thêm `snip_text` và nút `"snip"` trong `src-tauri/src/storage.rs`.
+    * Tạo `src/components/TextSnipOverlay.tsx` (khung kéo chọn sáng trên nền tối mờ, tự động copy vào clipboard, popup chỉnh sửa/copy/chọn ngôn ngữ quét lại/nối nhanh mã 12 số vào List 1) và tích hợp vào `src/App.tsx`, `src/components/FloatingControls.tsx`, `src/components/HotkeySettings.tsx`, `src/services/tauriApi.ts`, `src/types/macro.ts`, `src/index.css`.
+  * **Sửa layout Size tối giản & CSS chọn phím:**
+    * Bổ sung cuộn mượt `flex-1 min-h-0 overflow-y-auto` và chế độ gọn `uiSize="minimal"` cho `src/components/HotkeySettings.tsx` & `src/components/MacroPanel.tsx`.
+    * Đưa menu thả xuống của `src/components/KeyComboChip.tsx` ra `document.body` qua `createPortal` để không bị `backdrop-filter`/`transform`/`overflow` làm lệch tọa độ hay cắt khung.
+  * **Drag-and-Drop cho tab 🕘 Lịch sử:** Nâng cấp `src/components/HistorySettings.tsx` (tay nắm `⋮⋮` kéo thả sắp xếp thứ tự mục lịch sử + thả tệp `.json` để nhập nhanh, tự lưu vào `macro_history.json`) và nối handler trong `MacroPanel.tsx` & `App.tsx`.
+  * **Sửa lỗi link Windows GNU (`mingw64`):** Chuyển `[lib] crate-type` trong `src-tauri/Cargo.toml` sang `["rlib"]` (bỏ `cdylib`/`staticlib` chỉ dùng cho mobile) để tránh lỗi `export ordinal too large` khi build `.exe` trên `x86_64-pc-windows-gnu`.
+* **Kiểm tra:** `cargo test --manifest-path src-tauri/Cargo.toml` (`8/8 PASS` gồm test OCR Windows thực tế), `cargo build`, `tsc --noEmit && vite build` đạt `0` lỗi.
+* **Lệnh khôi phục về `v3.1.3` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard f6e39bf
+  ```

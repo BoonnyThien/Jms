@@ -20,6 +20,7 @@ pub struct HotkeyBindings {
     pub toggle_mode: String,
     pub paste_next: String,
     pub toggle_ghost: String,
+    pub snip_text: String,
 }
 
 impl Default for HotkeyBindings {
@@ -31,6 +32,7 @@ impl Default for HotkeyBindings {
             toggle_mode: "F6".to_string(),
             paste_next: "F10".to_string(),
             toggle_ghost: "Ctrl+Shift+G".to_string(),
+            snip_text: "Ctrl+Shift+X".to_string(),
         }
     }
 }
@@ -68,6 +70,7 @@ pub fn default_toolbar_order() -> Vec<String> {
         "play".to_string(),
         "record".to_string(),
         "list".to_string(),
+        "snip".to_string(),
         "reset".to_string(),
     ]
 }

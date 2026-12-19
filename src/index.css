@@ -343,3 +343,53 @@ select.step-input option:disabled {
   pointer-events: none;
   z-index: 100040;
 }
+
+/* ─── Feishu-Style Screen Text Snipping Overlay ───────── */
+.snip-overlay {
+  cursor: crosshair;
+}
+
+.snip-mask {
+  position: fixed;
+  background: rgba(8, 11, 20, 0.36);
+  pointer-events: none;
+}
+
+.snip-selection-box {
+  position: fixed;
+  border: 2px solid #38bdf8;
+  box-shadow:
+    0 0 0 1px rgba(12, 14, 24, 0.65),
+    0 0 18px rgba(56, 189, 248, 0.32);
+  pointer-events: none;
+  z-index: 100052;
+}
+
+.snip-corner {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  background: #e0f2fe;
+  border: 1.5px solid #0284c7;
+  border-radius: 1.5px;
+}
+
+.snip-corner--tl {
+  top: -4px;
+  left: -4px;
+}
+
+.snip-corner--tr {
+  top: -4px;
+  right: -4px;
+}
+
+.snip-corner--bl {
+  bottom: -4px;
+  left: -4px;
+}
+
+.snip-corner--br {
+  bottom: -4px;
+  right: -4px;
+}

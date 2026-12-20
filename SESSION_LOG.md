@@ -263,3 +263,36 @@
   ```bash
   git checkout main && git reset --hard dade840
   ```
+
+---
+
+## Phiên #13 — `003-perf-polish`: Độ bền Backend, Warm OCR Worker, Zero-Copy Binary IPC, Drag 60fps & CSS/Release Polish (`DONE`)
+* **Thời gian:** `2026-12-20 21:38 (+07:00)`
+* **Nhánh:** `feat/003-perf-polish` (tách từ `main` `6bd5f41` / `v3.2.0`)
+* **Rollback To (Trước phiên):** `6bd5f41` (`v3.2.0`)
+* **Checkpoint Đợt 1 (Backend):** `076c2c6`
+* **Checkpoint Đợt 2 (IPC/UI/Release):** `0136722`
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * **Đợt 1 (`076c2c6`):**
+    * `src-tauri/src/ocr.rs`: sửa `parse_ppm_p6` (`checked_add`, chặn `0`/OOM `MAX_PPM_DIM = 16_384` / `64M px`, xử lý `# comment` và `\r\n` không ăn nhầm pixel `0x0A`), thêm `magick import` + sửa fallback `scrot` (`-o` PNG→PPM), writer thread chống deadlock pipe `tesseract`; cache script path `OnceLock`, `to_high_contrast_bgra` Rust thuần (không clone thừa), warm worker `Windows.Media.Ocr` TTL `60s` + stderr drain + shutdown trên `RunEvent::Exit`.
+    * `src-tauri/src/storage.rs`: `write_json_atomic` (`tmp` + `sync_all` + `.bak` + `rename` + retry khóa Windows `5`/`32` + `TempFileGuard`), `read_json_with_backup`, `STORAGE_LOCK`, JSON compact cho danh sách lớn.
+    * `src-tauri/src/logger.rs`: cache `logs_dir` & giữ `File` handle, `format_utc_timestamp_ms` (độ phân giải ms UTC), xoay vòng `5 MiB` (`jms.log` → `jms.log.1`).
+    * `src-tauri/src/input.rs` & `src-tauri/src/lib.rs`: `pub mod timing` (giữ sàn an toàn `CTRL_HOLD_MS = 35`, `V_HOLD_MS = 35`, `CLIPBOARD_SETTLE_MS = 100`), poll `GetForegroundWindow()` `8ms/80ms`, Linux `split_type_chunks` gom batch `xdotool type`.
+  * **Đợt 2 (`0136722`):**
+    * Zero-copy binary IPC (`src-tauri/src/pin.rs`, `src-tauri/src/lib.rs`, `src/types/macro.ts`, `src/utils/snipComposite.ts`, `src/services/tauriApi.ts`, `src/components/TextSnipOverlay.tsx`, `src/components/snip/PinWindowView.tsx`): bỏ hoàn toàn `Array.from(rgba)` và Base64 `imageDataUrl` trên Desktop (`copy_image_bytes` & `create_pin` nhận raw binary `tauri::ipc::Request<'_>`, `get_pin_image_bytes` trả `tauri::ipc::Response`, `canvas.toBlob` + `ObjectURL` có `revokeObjectURL`, gom helper `imageUrlToRgba`, bỏ copy thừa ở `beginOcrSnapshot`).
+    * Debounce `saveMacroHistory` (`250ms`) / `saveCodeQueueState` (`150ms`) + flush khi `beforeunload` / trước `handleExecute`; adaptive hover polling (`35ms` active / `110ms` idle / `250ms` hidden) trong `src/App.tsx`.
+    * Kéo thả mượt (`src/hooks/useFloatingSnap.ts`, `src/hooks/useDraggable.ts`, `src/components/snip/SelectionBox.tsx`): cache `self`/`peerRefs` rects khi `pointerdown`, gộp `pointermove` qua `rAF`, kéo bằng GPU `translate3d` (`0` React re-render giữa lúc kéo ở `useFloatingSnap.ts`), chỉ emit `snapGuides` khi đổi giá trị.
+    * `src/index.css`: bỏ blur lồng nhau ở `.ctrl-btn`, giảm `.glass-card` `22px -> 10px` & `.recording-hint` `12px -> 8px`, `will-change: transform` & tạm bỏ blur ở `.glass-card--dragging`, thêm `@media (prefers-reduced-motion: reduce)`.
+    * `src-tauri/Cargo.toml`: thêm `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), **bảo toàn `crate-type = ["rlib"]` và không bật `panic = "abort"`**.
+* **Kiểm tra (theo yêu cầu không chạy E2E full tiến trình):**
+  * `cargo check --manifest-path src-tauri/Cargo.toml --offline`: **`0` lỗi, `0` cảnh báo**.
+  * `cargo clippy --manifest-path src-tauri/Cargo.toml --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo**.
+  * `cargo test --manifest-path src-tauri/Cargo.toml --offline --lib`: **`26/26 PASS`** (13 test cũ + 13 unit test mới).
+  * `ocr_harness` (`cargo check --target x86_64-pc-windows-gnu --offline`): **`0` lỗi, `0` cảnh báo**.
+  * `npm run build` (`tsc --noEmit && vite build`): **`0` lỗi** (`65 modules`, chunk lazy `AnnotationCanvas-42O5Qw7g.js` `5.81 kB`).
+  * Rà soát `AGENTS.md`: `0` `Array.from(rgba)`, `0` `panic = "abort"`, `0` production `.unwrap()`/`.expect()`, `tauri.conf.json` & `capabilities/*` không thay đổi.
+* **Lệnh khôi phục về `v3.2.0` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard 6bd5f41
+  ```

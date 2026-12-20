@@ -1330,7 +1330,8 @@ fn merge_strip_results(
 const MAX_PPM_DIM: u32 = 16_384;
 const MAX_PPM_PIXELS: usize = 64_000_000;
 
-/// Parse binary PPM (`P6`) bytes emitted by `grim -t ppm -` / `import ... ppm:-`.
+/// Parse binary PPM (`P6`) bytes (8-bit and 16-bit, `maxval` `1..=65535`)
+/// emitted by `grim -t ppm -` / `magick` / `import ... ppm:-`.
 pub fn parse_ppm_p6(bytes: &[u8]) -> Result<CapturedImage, String> {
     let mut i = 0usize;
     let mut tokens: Vec<&[u8]> = Vec::with_capacity(4);
@@ -1377,54 +1378,90 @@ pub fn parse_ppm_p6(bytes: &[u8]) -> Result<CapturedImage, String> {
             "Kích thước ảnh PPM vượt giới hạn an toàn ({width}×{height} > {MAX_PPM_DIM})."
         ));
     }
-    if maxval != 255 {
-        return Err(format!("Chỉ hỗ trợ PPM 8-bit (maxval=255), nhận {maxval}."));
+    if maxval == 0 || maxval > 65_535 {
+        return Err(format!(
+            "Giá trị maxval PPM không hợp lệ ({maxval}); chỉ hỗ trợ 1..=65535."
+        ));
     }
 
+    let bytes_per_sample: usize = if maxval > 255 { 2 } else { 1 };
     let pixel_count = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| "Số pixel PPM vượt giới hạn.".to_string())?;
     if pixel_count > MAX_PPM_PIXELS {
         return Err("Dung lượng ảnh PPM vượt quá ngưỡng an toàn 64M pixel.".to_string());
     }
-    let rgb_len = pixel_count
+    let sample_len = pixel_count
         .checked_mul(3)
+        .and_then(|v| v.checked_mul(bytes_per_sample))
         .ok_or_else(|| "Kích thước byte RGB PPM vượt giới hạn.".to_string())?;
     let bgra_len = pixel_count
         .checked_mul(4)
         .ok_or_else(|| "Kích thước byte BGRA PPM vượt giới hạn.".to_string())?;
 
     // Skip optional header comments directly after maxval before the separator whitespace.
+    let mut consumed_comment_eol = false;
     while i < bytes.len() && bytes[i] == b'#' {
         while i < bytes.len() && bytes[i] != b'\n' {
             i += 1;
         }
         if i < bytes.len() && bytes[i] == b'\n' {
             i += 1;
+            consumed_comment_eol = true;
         }
     }
 
-    // Consume the separator whitespace (handle CRLF only when remaining length matches `rgb_len`
-    // so a legitimate leading pixel byte 0x0A is never stripped).
-    if i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    // Consume the separator whitespace (handle CRLF only when remaining length matches `sample_len`
+    // so a legitimate leading pixel byte 0x0A or post-comment 0x20/0x0A is never stripped).
+    if i < bytes.len()
+        && bytes[i].is_ascii_whitespace()
+        && (!consumed_comment_eol || bytes.len().saturating_sub(i) > sample_len)
+    {
         let is_crlf_sep = bytes.get(i..i.saturating_add(2)) == Some(b"\r\n")
-            && bytes.len().saturating_sub(i.saturating_add(2)) == rgb_len;
+            && bytes.len().saturating_sub(i.saturating_add(2)) == sample_len;
         i = i.saturating_add(if is_crlf_sep { 2 } else { 1 });
     }
 
     let end = i
-        .checked_add(rgb_len)
+        .checked_add(sample_len)
         .ok_or_else(|| "Vị trí kết thúc pixel PPM tràn số.".to_string())?;
-    let rgb = bytes
+    let payload = bytes
         .get(i..end)
         .ok_or_else(|| "Dữ liệu pixel PPM bị cắt cụt.".to_string())?;
 
     let mut bgra = Vec::with_capacity(bgra_len);
-    for px in rgb.as_chunks::<3>().0 {
-        bgra.push(px[2]); // B
-        bgra.push(px[1]); // G
-        bgra.push(px[0]); // R
-        bgra.push(255); // A
+    if bytes_per_sample == 2 {
+        let scale_u16 = |hi: u8, lo: u8| -> u8 {
+            let v = u16::from_be_bytes([hi, lo]);
+            if maxval == 65_535 {
+                (v >> 8) as u8
+            } else {
+                ((v as u32 * 255 + maxval / 2) / maxval).min(255) as u8
+            }
+        };
+        for px in payload.as_chunks::<6>().0 {
+            let r = scale_u16(px[0], px[1]);
+            let g = scale_u16(px[2], px[3]);
+            let b = scale_u16(px[4], px[5]);
+            bgra.push(b); // B
+            bgra.push(g); // G
+            bgra.push(r); // R
+            bgra.push(255); // A
+        }
+    } else {
+        let scale_u8 = |v: u8| -> u8 {
+            if maxval == 255 {
+                v
+            } else {
+                ((v as u32 * 255 + maxval / 2) / maxval).min(255) as u8
+            }
+        };
+        for px in payload.as_chunks::<3>().0 {
+            bgra.push(scale_u8(px[2])); // B
+            bgra.push(scale_u8(px[1])); // G
+            bgra.push(scale_u8(px[0])); // R
+            bgra.push(255); // A
+        }
     }
 
     Ok(CapturedImage {
@@ -2481,11 +2518,28 @@ mod non_win_impl {
         for (bin, args) in [
             (
                 "magick",
-                vec!["import", "-window", "root", "-crop", geometry_magick.as_str(), "ppm:-"],
+                vec![
+                    "import",
+                    "-window",
+                    "root",
+                    "-crop",
+                    geometry_magick.as_str(),
+                    "-depth",
+                    "8",
+                    "ppm:-",
+                ],
             ),
             (
                 "import",
-                vec!["-window", "root", "-crop", geometry_magick.as_str(), "ppm:-"],
+                vec![
+                    "-window",
+                    "root",
+                    "-crop",
+                    geometry_magick.as_str(),
+                    "-depth",
+                    "8",
+                    "ppm:-",
+                ],
             ),
         ] {
             match Command::new(bin).args(&args).output() {
@@ -2520,8 +2574,8 @@ mod non_win_impl {
         {
             if status.success() && temp_path.exists() {
                 for (bin, args) in [
-                    ("magick", vec![path_str.as_str(), "ppm:-"]),
-                    ("convert", vec![path_str.as_str(), "ppm:-"]),
+                    ("magick", vec![path_str.as_str(), "-depth", "8", "ppm:-"]),
+                    ("convert", vec![path_str.as_str(), "-depth", "8", "ppm:-"]),
                 ] {
                     if let Ok(out) = Command::new(bin).args(&args).output() {
                         if out.status.success() && out.stdout.starts_with(b"P6") {
@@ -3141,6 +3195,87 @@ mod tests {
         ppm_0a.extend_from_slice(&[0x0A, 0x20, 0x30]);
         let img3 = parse_ppm_p6(&ppm_0a).expect("leading 0x0A pixel must remain intact");
         assert_eq!(&img3.pixels[0..4], &[0x30, 0x20, 0x0A, 255]);
+    }
+
+    #[test]
+    fn parse_ppm_p6_supports_16bit_maxval_65535_big_endian() {
+        let mut ppm = b"P6\n2 1\n65535\n".to_vec();
+        ppm.extend_from_slice(&[
+            0xFF, 0x00, 0x80, 0x80, 0x00, 0xFF, // pixel 0 -> R=255, G=128, B=0
+            0x12, 0x34, 0xAB, 0x00, 0xFF, 0xFF, // pixel 1 -> R=0x12, G=0xAB, B=255
+        ]);
+        let img = parse_ppm_p6(&ppm).expect("16-bit maxval=65535 PPM should parse");
+        assert_eq!(img.width, 2);
+        assert_eq!(img.height, 1);
+        assert_eq!(
+            img.pixels,
+            vec![
+                0x00, 0x80, 0xFF, 255, // pixel 0 BGRA
+                0xFF, 0xAB, 0x12, 255, // pixel 1 BGRA
+            ]
+        );
+
+        // Leading 0x0A byte in 16-bit payload must not be eaten as whitespace
+        let mut ppm_0a = b"P6\n1 1\n65535\n".to_vec();
+        ppm_0a.extend_from_slice(&[0x0A, 0x00, 0x20, 0xFF, 0x30, 0x11]);
+        let img_0a = parse_ppm_p6(&ppm_0a).expect("16-bit leading 0x0A should remain intact");
+        assert_eq!(img_0a.pixels, vec![0x30, 0x20, 0x0A, 255]);
+    }
+
+    #[test]
+    fn parse_ppm_p6_rejects_truncated_16bit_and_invalid_maxval() {
+        let mut truncated_2x1 = b"P6\n2 1\n65535\n".to_vec();
+        truncated_2x1.extend_from_slice(&[0u8; 11]); // expects 12 bytes
+        assert!(parse_ppm_p6(&truncated_2x1).is_err());
+
+        let mut truncated_1x1 = b"P6\n1 1\n65535\n".to_vec();
+        truncated_1x1.extend_from_slice(&[0u8; 5]); // expects 6 bytes
+        assert!(parse_ppm_p6(&truncated_1x1).is_err());
+
+        let mut short_8bit_len = b"P6\n1 1\n65535\n".to_vec();
+        short_8bit_len.extend_from_slice(&[10, 20, 30]); // only 3 bytes for 16-bit
+        assert!(parse_ppm_p6(&short_8bit_len).is_err());
+
+        assert!(parse_ppm_p6(b"P6\n1 1\n0\n\x00\x00\x00").is_err());
+        assert!(parse_ppm_p6(b"P6\n1 1\n65536\n\x00\x00\x00\x00\x00\x00").is_err());
+        assert!(parse_ppm_p6(b"P6\n1 1\n4294967295\n\x00\x00\x00\x00\x00\x00").is_err());
+    }
+
+    #[test]
+    fn parse_ppm_p6_handles_scaled_maxval_1000_and_255_with_comments_and_crlf() {
+        // 16-bit scaled maxval=1000 with # comment and CRLF
+        let mut ppm_1000 = b"P6\r\n# 16-bit scaled\r\n2 1\r\n1000\r\n".to_vec();
+        ppm_1000.extend_from_slice(&[
+            0x03, 0xE8, 0x01, 0xF4, 0x00, 0x00, // 1000, 500, 0 -> R=255, G=128, B=0
+            0x00, 0xC8, 0x02, 0xEE, 0x04, 0xB0, // 200, 750, 1200(clamped) -> R=51, G=191, B=255
+        ]);
+        let img_1000 = parse_ppm_p6(&ppm_1000).expect("maxval=1000 with comment/CRLF should parse");
+        assert_eq!(
+            img_1000.pixels,
+            vec![
+                0, 128, 255, 255, // pixel 0 BGRA
+                255, 191, 51, 255, // pixel 1 BGRA
+            ]
+        );
+
+        // Inline comment directly after maxval=1000 with payload starting with 0x20 (space byte)
+        let mut ppm_inline = b"P6\r\n1 1\r\n1000# inline note\r\n".to_vec();
+        ppm_inline.extend_from_slice(&[0x20, 0x00, 0x01, 0xF4, 0x03, 0xE8]);
+        let img_inline =
+            parse_ppm_p6(&ppm_inline).expect("post-comment 0x20 payload byte must remain intact");
+        assert_eq!(img_inline.pixels, vec![255, 128, 255, 255]);
+
+        // 8-bit maxval=255 with # comment and CRLF
+        let mut ppm_255 = b"P6\r\n# 8-bit maxval 255\r\n1 1\r\n255\r\n".to_vec();
+        ppm_255.extend_from_slice(&[12, 34, 56]);
+        let img_255 = parse_ppm_p6(&ppm_255).expect("maxval=255 with comment/CRLF should parse");
+        assert_eq!(img_255.pixels, vec![56, 34, 12, 255]);
+
+        // 8-bit scaled maxval=15 (< 255) with # comment and CRLF
+        let mut ppm_15 = b"P6\r\n# 8-bit scaled maxval 15\r\n1 1\r\n15\r\n".to_vec();
+        ppm_15.extend_from_slice(&[15, 8, 0]);
+        let img_15 = parse_ppm_p6(&ppm_15).expect("maxval=15 with comment/CRLF should parse");
+        assert_eq!(img_15.pixels, vec![0, 136, 255, 255]);
     }
 
     #[test]

@@ -239,3 +239,27 @@
   ```bash
   git checkout main && git reset --hard dade840
   ```
+
+---
+
+## Phiên #12 — Kiểm tra `cargo check` / `clippy` / `test` toàn dự án, Merge `main` & Phát hành Tag `v3.2.0` (`DONE`)
+* **Thời gian:** `2026-12-20 20:58 (+07:00)`
+* **Nhánh:** `feat/002-ocr-snip` $\rightarrow$ `main`
+* **Rollback To (Trước phiên):** `dade840` (`v3.1.4`)
+* **Checkpoint (Clippy Fix):** `92ca134`
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * Sửa 6 cảnh báo `cargo clippy -- -D warnings` và 1 import thừa `RawLine` trong `src-tauri/src/ocr.rs` (commit `92ca134`): `type StripBatchOutput`, helper `strip_progress_percent` dùng `checked_div`, `.as_chunks::<3/4>()`.
+  * Đồng bộ nâng phiên bản lên **`3.2.0`** tại `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`.
+  * Hợp nhất nhánh `feat/002-ocr-snip` vào `main`, gắn tag phát hành **`v3.2.0`** và đẩy lên `origin` để `.github/workflows/release.yml` tự động build & phát hành Windows (`.exe`/`.msi`) và Linux (`.AppImage`/`.deb`).
+* **Kiểm tra:**
+  * `cargo check --manifest-path src-tauri/Cargo.toml --offline`: đạt `0` lỗi, `0` cảnh báo (sau khi cài `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev` và fetch `clipboard-win`/`error-code`).
+  * `cargo clippy --manifest-path src-tauri/Cargo.toml --offline -- -D warnings`: đạt `0` lỗi, `0` cảnh báo.
+  * `cargo test --manifest-path src-tauri/Cargo.toml --offline --lib`: **`13/13 PASS`** (gồm toàn bộ 8 test `ocr::tests`).
+  * `ocr_harness` (`cargo check --target x86_64-pc-windows-gnu --offline`): `0` lỗi, `0` cảnh báo.
+  * `npm run build` (`coordinate-auto-clicker@3.2.0`): `0` lỗi; E2E Headless Firefox: `10/10 PASS` (`0` lỗi JS console).
+  * *Lưu ý:* Build chéo Windows GNU full crate trên Linux vẫn thiếu gói hệ thống `mingw-w64` (`x86_64-w64-mingw32-windres`) và `librsvg2-dev`; GitHub Actions (`windows-latest` & `ubuntu-22.04`) sẽ build & đóng gói đầy đủ khi push tag `v3.2.0`.
+* **Lệnh khôi phục `main` về `v3.1.4` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard dade840
+  ```

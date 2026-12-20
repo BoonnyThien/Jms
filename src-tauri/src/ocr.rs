@@ -12,6 +12,15 @@ const STRIP_MAX_SCALED_H: u32 = 1480;
 const STRIP_PAD: u32 = 20;
 const MAX_CANCELLED_HISTORY: usize = 64;
 
+type StripBatchOutput = (Vec<String>, Vec<(PlannedStrip, Vec<RawLine>)>, String);
+
+fn strip_progress_percent(done: usize, total: usize) -> u8 {
+    (done.saturating_mul(65))
+        .checked_div(total)
+        .map(|v| 25 + v.min(65) as u8)
+        .unwrap_or(90)
+}
+
 /// Raw BGRA8 top-down screenshot or crop stored strictly in RAM.
 #[derive(Debug, Clone)]
 pub struct CapturedImage {
@@ -1027,7 +1036,7 @@ pub fn scale_and_pad_bgra(src: &CapturedImage, scale: f32, pad: u32, bg: [u8; 4]
     let total = (out_w as usize) * (out_h as usize) * 4;
     let mut out = vec![0u8; total];
 
-    for chunk in out.chunks_exact_mut(4) {
+    for chunk in out.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&bg);
     }
 
@@ -1315,7 +1324,7 @@ pub fn parse_ppm_p6(bytes: &[u8]) -> Result<CapturedImage, String> {
         .ok_or_else(|| "Dữ liệu pixel PPM bị cắt cụt.".to_string())?;
 
     let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         bgra.push(px[2]); // B
         bgra.push(px[1]); // G
         bgra.push(px[0]); // R
@@ -1337,7 +1346,7 @@ fn encode_ppm_p6(img: &CapturedImage) -> Vec<u8> {
     let header = format!("P6\n{} {}\n255\n", img.width, img.height);
     let mut out = Vec::with_capacity(header.len() + (img.width as usize) * (img.height as usize) * 3);
     out.extend_from_slice(header.as_bytes());
-    for px in img.pixels.chunks_exact(4) {
+    for px in img.pixels.as_chunks::<4>().0 {
         out.push(px[2]); // R
         out.push(px[1]); // G
         out.push(px[0]); // B
@@ -2023,7 +2032,7 @@ try {
         registry: &Arc<OcrRunRegistry>,
         child_slot: &Arc<Mutex<Option<Child>>>,
         mut on_strip_done: F,
-    ) -> Result<(Vec<String>, Vec<(PlannedStrip, Vec<RawLine>)>, String), String>
+    ) -> Result<super::StripBatchOutput, String>
     where
         F: FnMut(usize, usize, &[String], &str),
     {
@@ -2171,7 +2180,7 @@ try {
 mod non_win_impl {
     use super::{
         encode_ppm_p6, parse_ppm_p6, parse_tesseract_tsv, sample_luminance_and_edge,
-        scale_and_pad_bgra, CapturedImage, OcrRunRegistry, PlannedStrip, RawLine,
+        scale_and_pad_bgra, CapturedImage, OcrRunRegistry, PlannedStrip,
     };
     use std::io::Write;
     use std::path::PathBuf;
@@ -2263,7 +2272,7 @@ mod non_win_impl {
         registry: &Arc<OcrRunRegistry>,
         child_slot: &Arc<Mutex<Option<Child>>>,
         mut on_strip_done: F,
-    ) -> Result<(Vec<String>, Vec<(PlannedStrip, Vec<RawLine>)>, String), String>
+    ) -> Result<super::StripBatchOutput, String>
     where
         F: FnMut(usize, usize, &[String], &str),
     {
@@ -2441,7 +2450,7 @@ where
         .filter(|s| !s.is_empty())
         .unwrap_or("auto");
 
-    let run_result: Result<(Vec<String>, Vec<(PlannedStrip, Vec<RawLine>)>, String), String> = {
+    let run_result: Result<StripBatchOutput, String> = {
         #[cfg(target_os = "windows")]
         {
             win_impl::spawn_and_run_worker(
@@ -2453,11 +2462,7 @@ where
                 &registry,
                 &child_slot,
                 |done, total, partial, strip_lang| {
-                    let pct = if total > 0 {
-                        25 + ((done * 65) / total).min(65) as u8
-                    } else {
-                        90
-                    };
+                    let pct = strip_progress_percent(done, total);
                     emit_progress(OcrProgressEvent {
                         run_id: run_id.clone(),
                         phase: OcrProgressPhase::Recognizing,
@@ -2483,11 +2488,7 @@ where
                 &registry,
                 &child_slot,
                 |done, total, partial, strip_lang| {
-                    let pct = if total > 0 {
-                        25 + ((done * 65) / total).min(65) as u8
-                    } else {
-                        90
-                    };
+                    let pct = strip_progress_percent(done, total);
                     emit_progress(OcrProgressEvent {
                         run_id: run_id.clone(),
                         phase: OcrProgressPhase::Recognizing,

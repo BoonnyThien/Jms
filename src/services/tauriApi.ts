@@ -801,9 +801,18 @@ export async function beginOcrSnapshot(): Promise<OcrSnapshotData> {
     snapshotId: meta.snapshotId,
   });
   const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-  const safeCopy = new Uint8Array(bytes.byteLength);
-  safeCopy.set(bytes);
-  const blob = new Blob([safeCopy], {
+  const canReuseBuffer =
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength;
+  const blobPart: ArrayBuffer | Uint8Array<ArrayBuffer> = canReuseBuffer
+    ? (bytes.buffer as ArrayBuffer)
+    : (() => {
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        return copy;
+      })();
+  const blob = new Blob([blobPart], {
     type: 'image/bmp',
   });
   const imageUrl = URL.createObjectURL(blob);
@@ -879,11 +888,13 @@ export async function copyImageBytes(
     }
     return;
   }
-  await invoke('copy_image_bytes', {
-    width,
-    height,
-    rgba: Array.from(rgba),
-  });
+  // Pack raw binary `[width u32 LE][height u32 LE][rgba bytes...]` (zero JSON array / zero Base64).
+  const packet = new Uint8Array(8 + rgba.byteLength);
+  const view = new DataView(packet.buffer);
+  view.setUint32(0, width, true);
+  view.setUint32(4, height, true);
+  packet.set(rgba, 8);
+  await invoke('copy_image_bytes', packet);
 }
 
 export async function captureScreenText(
@@ -921,22 +932,83 @@ export async function captureScreenText(
   }
 }
 
-export async function createPinItem(
-  payload: Omit<PinItem, 'id' | 'createdAt' | 'nativeWindow'>,
-): Promise<PinItem> {
+export interface CreatePinRequest {
+  imageDataUrl?: string | null;
+  pngBytes?: Uint8Array | null;
+  text: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  alwaysOnTop: boolean;
+  initialView: 'image' | 'text';
+}
+
+export async function createPinItem(payload: CreatePinRequest): Promise<PinItem> {
   if (!isTauri()) {
-    return createMockPin(payload);
+    return createMockPin({
+      imageDataUrl: payload.imageDataUrl ?? null,
+      hasImage: Boolean(payload.imageDataUrl || payload.pngBytes?.byteLength),
+      text: payload.text,
+      width: payload.width,
+      height: payload.height,
+      x: payload.x,
+      y: payload.y,
+      alwaysOnTop: payload.alwaysOnTop,
+      initialView: payload.initialView,
+    });
   }
-  return invoke<PinItem>('create_pin', {
-    imageDataUrl: payload.imageDataUrl,
-    text: payload.text,
-    width: payload.width,
-    height: payload.height,
-    x: payload.x,
-    y: payload.y,
-    alwaysOnTop: payload.alwaysOnTop,
-    initialView: payload.initialView,
+  const headerJson = new TextEncoder().encode(
+    JSON.stringify({
+      text: payload.text,
+      width: payload.width,
+      height: payload.height,
+      x: payload.x,
+      y: payload.y,
+      alwaysOnTop: payload.alwaysOnTop,
+      initialView: payload.initialView,
+    }),
+  );
+  const pngLen = payload.pngBytes?.byteLength ?? 0;
+  const packet = new Uint8Array(4 + headerJson.byteLength + pngLen);
+  const view = new DataView(packet.buffer);
+  view.setUint32(0, headerJson.byteLength, true);
+  packet.set(headerJson, 4);
+  if (payload.pngBytes && pngLen > 0) {
+    packet.set(payload.pngBytes, 4 + headerJson.byteLength);
+  }
+  const created = await invoke<PinItem>('create_pin', packet);
+  if (!created.nativeWindow && payload.imageDataUrl) {
+    return { ...created, imageDataUrl: payload.imageDataUrl };
+  }
+  return created;
+}
+
+export async function getPinImageUrl(
+  id: string,
+): Promise<{ url: string; revoke: () => void } | null> {
+  if (!isTauri()) {
+    const item = getMockPin(id);
+    if (!item?.imageDataUrl) return null;
+    return { url: item.imageDataUrl, revoke: () => {} };
+  }
+  const raw = await invoke<ArrayBuffer | Uint8Array>('get_pin_image_bytes', {
+    id,
   });
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const canReuse =
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength;
+  const blobPart: ArrayBuffer | Uint8Array<ArrayBuffer> = canReuse
+    ? (bytes.buffer as ArrayBuffer)
+    : (() => {
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        return copy;
+      })();
+  const url = URL.createObjectURL(new Blob([blobPart], { type: 'image/png' }));
+  return { url, revoke: () => URL.revokeObjectURL(url) };
 }
 
 export async function getPinItem(id: string): Promise<PinItem | null> {

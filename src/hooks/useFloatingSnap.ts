@@ -21,6 +21,22 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
+interface DragCache {
+  selfWidth: number;
+  selfHeight: number;
+  vw: number;
+  vh: number;
+  peerRects: DOMRect[];
+  dragOrigin: Point2D;
+}
+
+/**
+ * High-performance pointer drag hook with magnetic snapping:
+ * - Caches self + peer bounding rects once on `pointerdown` (zero layout thrash while dragging)
+ * - Coalesces `pointermove` via `requestAnimationFrame`
+ * - Applies GPU-composited `translate3d` directly on DOM node (0 React re-renders during drag)
+ * - Only notifies `onSnapGuidesChange` when guide coordinates actually change
+ */
 export function useFloatingSnap({
   initialPos,
   selfRef,
@@ -38,6 +54,13 @@ export function useFloatingSnap({
   const offsetRef = useRef<Point2D>({ x: 0, y: 0 });
   const draggingRef = useRef(false);
   const movedDistanceRef = useRef(0);
+  const rafIdRef = useRef<number | null>(null);
+  const latestCursorRef = useRef<Point2D | null>(null);
+  const dragCacheRef = useRef<DragCache | null>(null);
+  const lastGuideRef = useRef<{ vx: number | null; hy: number | null }>({
+    vx: null,
+    hy: null,
+  });
 
   const peerRefsRef = useRef(peerRefs);
   peerRefsRef.current = peerRefs;
@@ -49,13 +72,30 @@ export function useFloatingSnap({
     posRef.current = initialPos;
   }, [initialPos.x, initialPos.y]);
 
+  const emitGuidesIfChanged = useCallback(
+    (verticalX: number | null, horizontalY: number | null) => {
+      const prev = lastGuideRef.current;
+      if (prev.vx === verticalX && prev.hy === horizontalY) return;
+      lastGuideRef.current = { vx: verticalX, hy: horizontalY };
+      onSnapGuidesChange?.(
+        verticalX !== null || horizontalY !== null
+          ? { verticalX, horizontalY }
+          : null,
+      );
+    },
+    [onSnapGuidesChange],
+  );
+
   const computeSnappedPosition = useCallback(
-    (rawX: number, rawY: number): { x: number; y: number; guides: SnapGuideLines } => {
-      const selfRect = selfRef.current?.getBoundingClientRect();
-      const width = selfRect?.width ?? 280;
-      const height = selfRect?.height ?? 60;
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
+    (
+      rawX: number,
+      rawY: number,
+    ): { x: number; y: number; verticalX: number | null; horizontalY: number | null } => {
+      const cache = dragCacheRef.current;
+      const width = cache?.selfWidth ?? 280;
+      const height = cache?.selfHeight ?? 60;
+      const vw = cache?.vw ?? window.innerWidth;
+      const vh = cache?.vh ?? window.innerHeight;
 
       let x = clamp(rawX, VIEWPORT_MARGIN, vw - width - VIEWPORT_MARGIN);
       let y = clamp(rawY, VIEWPORT_MARGIN, vh - height - VIEWPORT_MARGIN);
@@ -85,20 +125,12 @@ export function useFloatingSnap({
           }
         };
 
-        // Screen edge snapping
         trySnapX(VIEWPORT_MARGIN, VIEWPORT_MARGIN);
         trySnapX(vw - width - VIEWPORT_MARGIN, vw - VIEWPORT_MARGIN);
         trySnapY(VIEWPORT_MARGIN, VIEWPORT_MARGIN);
         trySnapY(vh - height - VIEWPORT_MARGIN, vh - VIEWPORT_MARGIN);
 
-        // Peer floating panel / toolbar snapping
-        for (const peerRef of peerRefsRef.current) {
-          const peerEl = peerRef.current;
-          if (!peerEl || peerEl === selfRef.current) continue;
-          const peer = peerEl.getBoundingClientRect();
-          if (peer.width === 0 || peer.height === 0) continue;
-
-          // Dock side-by-side with small gap, or align flush edges
+        for (const peer of cache?.peerRects ?? []) {
           trySnapX(peer.right + PANEL_GAP, peer.right + PANEL_GAP / 2);
           trySnapX(peer.left - width - PANEL_GAP, peer.left - PANEL_GAP / 2);
           trySnapX(peer.left, peer.left);
@@ -114,39 +146,74 @@ export function useFloatingSnap({
       return {
         x: Math.round(x),
         y: Math.round(y),
-        guides: { verticalX: guideX, horizontalY: guideY },
+        verticalX: guideX,
+        horizontalY: guideY,
       };
     },
-    [selfRef, snapThreshold],
+    [snapThreshold],
   );
 
   useEffect(() => {
-    const handlePointerMove = (event: PointerEvent) => {
-      if (!draggingRef.current) return;
-      const dx = event.clientX - startCursorRef.current.x;
-      const dy = event.clientY - startCursorRef.current.y;
+    const flushFrame = () => {
+      rafIdRef.current = null;
+      if (!draggingRef.current || !latestCursorRef.current) return;
+      const cursor = latestCursorRef.current;
+      const dx = cursor.x - startCursorRef.current.x;
+      const dy = cursor.y - startCursorRef.current.y;
       movedDistanceRef.current = Math.max(
         movedDistanceRef.current,
         Math.hypot(dx, dy),
       );
 
-      const rawX = event.clientX - offsetRef.current.x;
-      const rawY = event.clientY - offsetRef.current.y;
-      const { x, y, guides } = computeSnappedPosition(rawX, rawY);
-      const nextPos = { x, y };
-      posRef.current = nextPos;
-      setPos(nextPos);
-      onSnapGuidesChange?.(
-        guides.verticalX !== null || guides.horizontalY !== null ? guides : null,
-      );
+      const rawX = cursor.x - offsetRef.current.x;
+      const rawY = cursor.y - offsetRef.current.y;
+      const { x, y, verticalX, horizontalY } = computeSnappedPosition(rawX, rawY);
+      posRef.current = { x, y };
+
+      const el = selfRef.current;
+      const origin = dragCacheRef.current?.dragOrigin;
+      if (el && origin) {
+        el.style.transform = `translate3d(${x - origin.x}px, ${y - origin.y}px, 0)`;
+      } else {
+        setPos({ x, y });
+      }
+      emitGuidesIfChanged(verticalX, horizontalY);
+    };
+
+    const handlePointerMove = (event: PointerEvent) => {
+      if (!draggingRef.current) return;
+      latestCursorRef.current = { x: event.clientX, y: event.clientY };
+      if (rafIdRef.current === null) {
+        rafIdRef.current = window.requestAnimationFrame(flushFrame);
+      }
     };
 
     const finishDrag = () => {
       if (!draggingRef.current) return;
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      if (latestCursorRef.current) {
+        const cursor = latestCursorRef.current;
+        const rawX = cursor.x - offsetRef.current.x;
+        const rawY = cursor.y - offsetRef.current.y;
+        const { x, y } = computeSnappedPosition(rawX, rawY);
+        posRef.current = { x, y };
+      }
+
+      const el = selfRef.current;
+      if (el) {
+        el.style.transform = '';
+      }
+
       draggingRef.current = false;
+      latestCursorRef.current = null;
+      dragCacheRef.current = null;
+      setPos(posRef.current);
       setIsDragging(false);
       onDraggingChange?.(false);
-      onSnapGuidesChange?.(null);
+      emitGuidesIfChanged(null, null);
       if (movedDistanceRef.current > 2) {
         onPositionChange?.(posRef.current);
       }
@@ -157,18 +224,50 @@ export function useFloatingSnap({
     window.addEventListener('pointercancel', finishDrag);
 
     return () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', finishDrag);
       window.removeEventListener('pointercancel', finishDrag);
     };
-  }, [computeSnappedPosition, onDraggingChange, onPositionChange, onSnapGuidesChange]);
+  }, [
+    selfRef,
+    computeSnappedPosition,
+    emitGuidesIfChanged,
+    onDraggingChange,
+    onPositionChange,
+  ]);
 
-  const startDrag = (event: React.MouseEvent<HTMLElement> | React.PointerEvent<HTMLElement>) => {
+  const startDrag = (
+    event: React.MouseEvent<HTMLElement> | React.PointerEvent<HTMLElement>,
+  ) => {
     if (event.button !== 0) return;
+
+    const selfRect = selfRef.current?.getBoundingClientRect();
+    const peerRects: DOMRect[] = [];
+    for (const peerRef of peerRefsRef.current) {
+      const peerEl = peerRef.current;
+      if (!peerEl || peerEl === selfRef.current) continue;
+      const r = peerEl.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) peerRects.push(r);
+    }
+
+    dragCacheRef.current = {
+      selfWidth: selfRect?.width ?? 280,
+      selfHeight: selfRect?.height ?? 60,
+      vw: window.innerWidth,
+      vh: window.innerHeight,
+      peerRects,
+      dragOrigin: { ...posRef.current },
+    };
+
     draggingRef.current = true;
     setIsDragging(true);
     movedDistanceRef.current = 0;
     startCursorRef.current = { x: event.clientX, y: event.clientY };
+    latestCursorRef.current = { x: event.clientX, y: event.clientY };
     offsetRef.current = {
       x: event.clientX - posRef.current.x,
       y: event.clientY - posRef.current.y,

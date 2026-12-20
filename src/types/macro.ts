@@ -193,7 +193,8 @@ export interface AnnotationItem {
 
 export interface PinItem {
   id: string;
-  imageDataUrl: string | null;
+  hasImage?: boolean;
+  imageDataUrl?: string | null;
   text: string;
   width: number;
   height: number;

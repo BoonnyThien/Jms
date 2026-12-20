@@ -788,25 +788,17 @@ fn cancel_ocr_run(
     Ok(was_active)
 }
 
-/// Write raw RGBA8 pixels directly to the OS clipboard using the existing clipboard-manager plugin.
+/// Write raw binary RGBA8 pixels (`[width u32 LE][height u32 LE][rgba bytes...]`)
+/// directly to the OS clipboard — zero JSON array / zero Base64 overhead.
 #[tauri::command]
-fn copy_image_bytes(
-    app: AppHandle,
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-) -> Result<(), String> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| "Kích thước ảnh copy vượt quá giới hạn.".to_string())?;
-    if rgba.len() != expected {
-        return Err(format!(
-            "Dữ liệu ảnh RGBA không khớp kích thước ({} != {}).",
-            rgba.len(),
-            expected
-        ));
-    }
+fn copy_image_bytes(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes,
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("copy_image_bytes yêu cầu dữ liệu nhị phân (InvokeBody::Raw).".to_string());
+        }
+    };
+    let (width, height, rgba) = pin::decode_raw_rgba_payload(raw)?;
     let image = tauri::image::Image::new_owned(rgba, width, height);
     app.clipboard()
         .write_image(&image)
@@ -814,49 +806,62 @@ fn copy_image_bytes(
     logger::append_log(
         &app,
         "INFO",
-        &format!("Copied image ({width}x{height}) to clipboard"),
+        &format!("Copied raw image ({width}x{height}) to clipboard"),
     );
     Ok(())
 }
 
-/// Create a standalone always-on-top Pin window (or return `nativeWindow: false` fallback).
+/// Atomically create a standalone always-on-top Pin window from raw binary payload
+/// `[header_len u32 LE][UTF-8 JSON header][optional PNG bytes...]` (zero Base64 IPC).
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 fn create_pin(
     app: AppHandle,
     state: State<'_, AppState>,
-    image_data_url: Option<String>,
-    text: String,
-    width: f64,
-    height: f64,
-    x: f64,
-    y: f64,
-    always_on_top: bool,
-    initial_view: String,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<pin::PinItem, String> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes,
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("create_pin yêu cầu dữ liệu nhị phân (InvokeBody::Raw).".to_string());
+        }
+    };
+    let (header, image_png) = pin::decode_create_pin_payload(raw)?;
     let item = pin::PinItem {
         id: String::new(),
-        image_data_url,
-        text,
-        width,
-        height,
-        x,
-        y,
-        always_on_top,
-        initial_view,
+        has_image: image_png.is_some(),
+        text: header.text,
+        width: header.width,
+        height: header.height,
+        x: header.x,
+        y: header.y,
+        always_on_top: header.always_on_top,
+        initial_view: header.initial_view,
         native_window: false,
         created_at: 0,
     };
-    let created = pin::create_pin_window(&app, Arc::clone(&state.pin_store), item)?;
+    let created = pin::create_pin_window(&app, Arc::clone(&state.pin_store), item, image_png)?;
     logger::append_log(
         &app,
         "INFO",
         &format!(
-            "Created pin (id={}, native={})",
-            created.id, created.native_window
+            "Created pin (id={}, hasImage={}, native={})",
+            created.id, created.has_image, created.native_window
         ),
     );
     Ok(created)
+}
+
+/// Stream raw binary PNG bytes for a pinned window (zero Base64 / JSON bloat).
+#[tauri::command]
+fn get_pin_image_bytes(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let png = state
+        .pin_store
+        .get_image_png(&id)
+        .ok_or_else(|| "Không có ảnh nhị phân cho cửa sổ ghim này.".to_string())?;
+    Ok(tauri::ipc::Response::new(png))
 }
 
 #[tauri::command]
@@ -1124,6 +1129,7 @@ pub fn run() {
             copy_image_bytes,
             create_pin,
             get_pin_item,
+            get_pin_image_bytes,
             update_pin_always_on_top,
             close_pin,
             pin_append_codes_to_list1,

@@ -26,3 +26,11 @@ windows-sys = { version = "0.59", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Keep default unwind panic behavior (do NOT set panic = "abort") so RAII modifier/OCR guards
+# and Tauri callbacks unwind safely; keep [lib] crate-type = ["rlib"] for Windows GNU linking.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

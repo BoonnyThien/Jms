@@ -41,7 +41,8 @@ interface TextSnipOverlayProps {
   onRegionOcr: (rect: SnipRect) => void;
   onCopyImage: (width: number, height: number, rgba: Uint8Array) => Promise<void>;
   onPinImage: (payload: {
-    imageDataUrl: string;
+    imageDataUrl: string | null;
+    pngBytes: Uint8Array;
     width: number;
     height: number;
     x: number;
@@ -141,7 +142,8 @@ export function TextSnipOverlay({
         annotations,
       );
       await onPinImage({
-        imageDataUrl: output.dataUrl,
+        imageDataUrl: output.objectUrl,
+        pngBytes: output.pngBytes,
         width: output.width,
         height: output.height,
         x: activeRect.x,
@@ -404,6 +406,7 @@ interface TextSnipResultCardProps {
   onAppendCodesToList1: (codes: string[], dedupe?: boolean) => void;
   onPinResult: (payload: {
     imageDataUrl: string | null;
+    pngBytes?: Uint8Array | null;
     text: string;
     width: number;
     height: number;
@@ -526,17 +529,21 @@ export const TextSnipResultCard = forwardRef<HTMLDivElement, TextSnipResultCardP
     };
 
     const handlePinTextOrImage = async (view: 'text' | 'image') => {
-      let dataUrl: string | null = null;
+      let objectUrl: string | null = null;
+      let pngBytes: Uint8Array | null = null;
       if (snapshotUrl) {
         try {
           const out = await compositeAnnotatedCrop(snapshotUrl, rect, []);
-          dataUrl = out.dataUrl;
+          objectUrl = out.objectUrl;
+          pngBytes = out.pngBytes;
         } catch {
-          dataUrl = null;
+          objectUrl = null;
+          pngBytes = null;
         }
       }
       await onPinResult({
-        imageDataUrl: dataUrl,
+        imageDataUrl: objectUrl,
+        pngBytes,
         text,
         width: Math.max(220, Math.min(480, Math.round(rect.width))),
         height: Math.max(140, Math.min(360, Math.round(rect.height))),

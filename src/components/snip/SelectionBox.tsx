@@ -39,6 +39,8 @@ interface DragState {
   pointerId: number;
   startX: number;
   startY: number;
+  vw: number;
+  vh: number;
   origin: SnipRect;
 }
 
@@ -71,16 +73,16 @@ export function SelectionBox({
   children,
 }: SelectionBoxProps) {
   const dragRef = useRef<DragState | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const latestEventRef = useRef<{ clientX: number; clientY: number; shiftKey: boolean } | null>(null);
 
-  const handlePointerMove = useCallback(
-    (event: PointerEvent) => {
-      const drag = dragRef.current;
-      if (!drag || event.pointerId !== drag.pointerId) return;
-      const dx = event.clientX - drag.startX;
-      const dy = event.clientY - drag.startY;
+  const applyDrag = useCallback(
+    (drag: DragState, clientX: number, clientY: number, shiftKey: boolean) => {
+      const dx = clientX - drag.startX;
+      const dy = clientY - drag.startY;
       const o = drag.origin;
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
+      const vw = drag.vw;
+      const vh = drag.vh;
 
       if (drag.mode === 'move') {
         onChangeRect(
@@ -112,9 +114,8 @@ export function SelectionBox({
         bottom = Math.min(vh, Math.max(top + MIN_RECT_SIZE, o.y + o.height + dy));
       }
 
-      // Hold Shift on corner handles to keep a square aspect ratio
       const isCorner = drag.mode.length === 2;
-      if (event.shiftKey && isCorner) {
+      if (shiftKey && isCorner) {
         const w = right - left;
         const h = bottom - top;
         const side = Math.max(MIN_RECT_SIZE, Math.max(w, h));
@@ -134,17 +135,53 @@ export function SelectionBox({
     [onChangeRect],
   );
 
-  const finishDrag = useCallback((event: PointerEvent) => {
-    const drag = dragRef.current;
-    if (!drag || event.pointerId !== drag.pointerId) return;
-    dragRef.current = null;
-  }, []);
+  const handlePointerMove = useCallback(
+    (event: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      latestEventRef.current = {
+        clientX: event.clientX,
+        clientY: event.clientY,
+        shiftKey: event.shiftKey,
+      };
+      if (rafIdRef.current === null) {
+        rafIdRef.current = window.requestAnimationFrame(() => {
+          rafIdRef.current = null;
+          const active = dragRef.current;
+          const latest = latestEventRef.current;
+          if (active && latest) {
+            applyDrag(active, latest.clientX, latest.clientY, latest.shiftKey);
+          }
+        });
+      }
+    },
+    [applyDrag],
+  );
+
+  const finishDrag = useCallback(
+    (event: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      applyDrag(drag, event.clientX, event.clientY, event.shiftKey);
+      latestEventRef.current = null;
+      dragRef.current = null;
+    },
+    [applyDrag],
+  );
 
   useEffect(() => {
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', finishDrag);
     window.addEventListener('pointercancel', finishDrag);
     return () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', finishDrag);
       window.removeEventListener('pointercancel', finishDrag);
@@ -168,6 +205,8 @@ export function SelectionBox({
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
+      vw: window.innerWidth,
+      vh: window.innerHeight,
       origin: { ...rect },
     };
   };

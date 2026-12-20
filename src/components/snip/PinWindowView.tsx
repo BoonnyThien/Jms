@@ -4,36 +4,17 @@ import {
   closePinItem,
   copyImageBytes,
   copyTextToClipboard,
+  getPinImageUrl,
   getPinItem,
   pinAppendCodesToList1,
   updatePinAlwaysOnTop,
 } from '../../services/tauriApi';
 import type { PinItem } from '../../types/macro';
+import { imageUrlToRgba } from '../../utils/snipComposite';
 import { PinnedCard } from './PinnedCard';
 
 interface PinWindowViewProps {
   pinId: string;
-}
-
-async function dataUrlToRgba(dataUrl: string): Promise<{ width: number; height: number; rgba: Uint8Array }> {
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('Không thể giải mã ảnh ghim.'));
-    el.src = dataUrl;
-  });
-  const canvas = document.createElement('canvas');
-  canvas.width = img.naturalWidth || 1;
-  canvas.height = img.naturalHeight || 1;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Không thể tạo canvas copy ảnh.');
-  ctx.drawImage(img, 0, 0);
-  const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  return {
-    width: canvas.width,
-    height: canvas.height,
-    rgba: new Uint8Array(data.data),
-  };
 }
 
 export function PinWindowView({ pinId }: PinWindowViewProps) {
@@ -42,15 +23,38 @@ export function PinWindowView({ pinId }: PinWindowViewProps) {
 
   useEffect(() => {
     let mounted = true;
-    void getPinItem(pinId)
-      .then((found) => {
-        if (mounted) setItem(found);
-      })
-      .finally(() => {
+    let revokeImage: (() => void) | undefined;
+
+    void (async () => {
+      try {
+        const found = await getPinItem(pinId);
+        if (!mounted || !found) return;
+
+        let resolvedUrl = found.imageDataUrl ?? null;
+        if (!resolvedUrl && found.hasImage) {
+          try {
+            const loaded = await getPinImageUrl(pinId);
+            if (!mounted) {
+              loaded?.revoke();
+              return;
+            }
+            if (loaded) {
+              revokeImage = loaded.revoke;
+              resolvedUrl = loaded.url;
+            }
+          } catch {
+            resolvedUrl = null;
+          }
+        }
+        setItem({ ...found, imageDataUrl: resolvedUrl });
+      } finally {
         if (mounted) setLoading(false);
-      });
+      }
+    })();
+
     return () => {
       mounted = false;
+      revokeImage?.();
     };
   }, [pinId]);
 
@@ -74,8 +78,8 @@ export function PinWindowView({ pinId }: PinWindowViewProps) {
         void getCurrentWebviewWindow().setAlwaysOnTop(next).catch(() => {});
       }}
       onCopyText={copyTextToClipboard}
-      onCopyImage={async (dataUrl) => {
-        const { width, height, rgba } = await dataUrlToRgba(dataUrl);
+      onCopyImage={async (imgUrl) => {
+        const { width, height, rgba } = await imageUrlToRgba(imgUrl);
         await copyImageBytes(width, height, rgba);
       }}
       onAppendCodesToList1={(codes) => {

@@ -78,6 +78,7 @@ import {
   detectHotkeyMacroConflicts,
   matchesAccelerator,
 } from './utils/hotkeys';
+import { imageUrlToRgba } from './utils/snipComposite';
 
 interface Ripple {
   id: number;
@@ -125,6 +126,10 @@ export default function App() {
   const isDraggingRef = useRef(false);
   const activeRunIdRef = useRef(0);
   const runAbortRef = useRef<AbortController | null>(null);
+  const historySaveTimerRef = useRef<number | null>(null);
+  const pendingHistoryRef = useRef<MacroHistoryItem[] | null>(null);
+  const queueSaveTimerRef = useRef<number | null>(null);
+  const pendingQueueRef = useRef<CodeQueueState | null>(null);
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [layout, setLayout] = useState<LayoutConfig>(DEFAULT_LAYOUT);
@@ -170,6 +175,62 @@ export default function App() {
     () => detectHotkeyMacroConflicts(settings.hotkeys, steps),
     [settings.hotkeys, steps],
   );
+
+  const flushPendingSaves = useCallback(() => {
+    if (historySaveTimerRef.current !== null) {
+      window.clearTimeout(historySaveTimerRef.current);
+      historySaveTimerRef.current = null;
+    }
+    if (pendingHistoryRef.current) {
+      const batch = pendingHistoryRef.current;
+      pendingHistoryRef.current = null;
+      void saveMacroHistory(batch);
+    }
+    if (queueSaveTimerRef.current !== null) {
+      window.clearTimeout(queueSaveTimerRef.current);
+      queueSaveTimerRef.current = null;
+    }
+    if (pendingQueueRef.current) {
+      const q = pendingQueueRef.current;
+      pendingQueueRef.current = null;
+      void saveCodeQueueState(q);
+    }
+  }, []);
+
+  const scheduleSaveHistory = useCallback((items: MacroHistoryItem[]) => {
+    pendingHistoryRef.current = items;
+    if (historySaveTimerRef.current !== null) {
+      window.clearTimeout(historySaveTimerRef.current);
+    }
+    historySaveTimerRef.current = window.setTimeout(() => {
+      historySaveTimerRef.current = null;
+      const batch = pendingHistoryRef.current;
+      pendingHistoryRef.current = null;
+      if (batch) void saveMacroHistory(batch);
+    }, 250);
+  }, []);
+
+  const scheduleSaveQueue = useCallback((queue: CodeQueueState) => {
+    pendingQueueRef.current = queue;
+    if (queueSaveTimerRef.current !== null) {
+      window.clearTimeout(queueSaveTimerRef.current);
+    }
+    queueSaveTimerRef.current = window.setTimeout(() => {
+      queueSaveTimerRef.current = null;
+      const q = pendingQueueRef.current;
+      pendingQueueRef.current = null;
+      if (q) void saveCodeQueueState(q);
+    }, 150);
+  }, []);
+
+  useEffect(() => {
+    const onUnload = () => flushPendingSaves();
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onUnload);
+      flushPendingSaves();
+    };
+  }, [flushPendingSaves]);
 
   const updateSettings = useCallback(
     (updater: (prev: AppSettings) => AppSettings) => {
@@ -434,19 +495,35 @@ export default function App() {
         });
 
         await updateClickThrough(!isInsideAnyWidget);
+        return isInsideAnyWidget;
       } catch {
         // Ignore transient cursor query errors
+        return false;
       }
     };
 
-    void syncHoverHitTest();
-    const timer = window.setInterval(() => {
-      void syncHoverHitTest();
-    }, 35);
+    // Adaptive polling: 35ms while hovering/active/dragging, 110ms when idle outside widgets, paused when hidden.
+    let timeoutId: number | null = null;
+    const scheduleNext = async () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        timeoutId = window.setTimeout(() => void scheduleNext(), 250);
+        return;
+      }
+      const hovered = await syncHoverHitTest();
+      if (cancelled) return;
+      const nextDelay =
+        hovered || isDraggingRef.current || snipPhase === 'capturing'
+          ? 35
+          : 110;
+      timeoutId = window.setTimeout(() => void scheduleNext(), nextDelay);
+    };
+
+    void scheduleNext();
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
     };
   }, [
     isDesktop,
@@ -520,6 +597,7 @@ export default function App() {
       const controller = new AbortController();
       runAbortRef.current = controller;
 
+      flushPendingSaves();
       setErrorMessage(null);
       setPlaybackStatus('running');
       setPlaybackInfo({ current: 0, total: exportSteps.length });
@@ -548,6 +626,7 @@ export default function App() {
       settings.runMode,
       settings.repeatAfterCycle,
       codeQueue,
+      flushPendingSaves,
     ],
   );
 
@@ -860,6 +939,7 @@ export default function App() {
   const handleCreatePin = useCallback(
     async (payload: {
       imageDataUrl: string | null;
+      pngBytes?: Uint8Array | null;
       text: string;
       width: number;
       height: number;
@@ -874,6 +954,8 @@ export default function App() {
         });
         if (!created.nativeWindow) {
           setFallbackPins((prev) => [...prev, created]);
+        } else if (payload.imageDataUrl?.startsWith('blob:')) {
+          URL.revokeObjectURL(payload.imageDataUrl);
         }
         // Close snipping selection after pinning an image directly from overlay
         if (snipPhase !== 'idle') {
@@ -883,6 +965,9 @@ export default function App() {
           if (!snipResult) releaseOcrSnapshot();
         }
       } catch (err) {
+        if (payload.imageDataUrl?.startsWith('blob:')) {
+          URL.revokeObjectURL(payload.imageDataUrl);
+        }
         setErrorMessage(String(err));
       }
     },
@@ -890,7 +975,13 @@ export default function App() {
   );
 
   const handleCloseFallbackPin = useCallback((id: string) => {
-    setFallbackPins((prev) => prev.filter((p) => p.id !== id));
+    setFallbackPins((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target?.imageDataUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(target.imageDataUrl);
+      }
+      return prev.filter((p) => p.id !== id);
+    });
     void closePinItem(id);
   }, []);
 
@@ -1295,10 +1386,10 @@ export default function App() {
           ? { ...item, steps: exported, updatedAt: Date.now() }
           : item,
       );
-      void saveMacroHistory(next);
+      scheduleSaveHistory(next);
       return next;
     });
-  }, [steps, activeHistoryId]);
+  }, [steps, activeHistoryId, scheduleSaveHistory]);
 
   const handleCreateHistory = useCallback(
     (rawName: string) => {
@@ -1485,7 +1576,7 @@ export default function App() {
 
   const syncCodeQueue = (nextQueue: CodeQueueState) => {
     setCodeQueue(nextQueue);
-    void saveCodeQueueState(nextQueue);
+    scheduleSaveQueue(nextQueue);
   };
 
   const handleAppendCodesToList1 = useCallback(
@@ -1506,12 +1597,12 @@ export default function App() {
           list2: prev.list2,
           initialBatch: prev.list2.length === 0 ? [...nextList1] : prev.initialBatch,
         };
-        void saveCodeQueueState(nextQueue);
+        scheduleSaveQueue(nextQueue);
         return nextQueue;
       });
       updateLayout((prev) => ({ ...prev, codeListOpen: true }));
     },
-    [updateLayout],
+    [updateLayout, scheduleSaveQueue],
   );
 
   // Listen for codes sent from standalone native Pin windows
@@ -1597,6 +1688,7 @@ export default function App() {
           onPinImage={(payload) =>
             handleCreatePin({
               imageDataUrl: payload.imageDataUrl,
+              pngBytes: payload.pngBytes,
               text: '',
               width: payload.width,
               height: payload.height,
@@ -1647,22 +1739,9 @@ export default function App() {
             standalone={false}
             onToggleAlwaysOnTop={(id, next) => void updatePinAlwaysOnTop(id, next)}
             onCopyText={copyTextToClipboard}
-            onCopyImage={async (dataUrl) => {
-              const img = new Image();
-              await new Promise<void>((res, rej) => {
-                img.onload = () => res();
-                img.onerror = () => rej(new Error('Image decode failed'));
-                img.src = dataUrl;
-              });
-              const c = document.createElement('canvas');
-              c.width = img.naturalWidth || 1;
-              c.height = img.naturalHeight || 1;
-              const ctx = c.getContext('2d');
-              if (ctx) {
-                ctx.drawImage(img, 0, 0);
-                const d = ctx.getImageData(0, 0, c.width, c.height);
-                await copyImageBytes(c.width, c.height, new Uint8Array(d.data));
-              }
+            onCopyImage={async (imgUrl) => {
+              const { width, height, rgba } = await imageUrlToRgba(imgUrl);
+              await copyImageBytes(width, height, rgba);
             }}
             onAppendCodesToList1={(codes) => handleAppendCodesToList1(codes, false)}
             onClose={handleCloseFallbackPin}

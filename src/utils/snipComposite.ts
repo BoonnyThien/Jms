@@ -134,15 +134,37 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
 }
 
 export interface CompositeCropOutput {
-  dataUrl: string;
+  pngBytes: Uint8Array;
+  objectUrl: string;
   width: number;
   height: number;
   rgba: Uint8Array;
 }
 
 /**
- * Flatten the clean snapshot crop plus any vector annotations into a PNG data URL
- * and raw RGBA8 bytes (used for Copy Image and Pin Window).
+ * Decode an image URL (Blob ObjectURL or data URL) into raw RGBA8 pixels.
+ */
+export async function imageUrlToRgba(
+  url: string,
+): Promise<{ width: number; height: number; rgba: Uint8Array }> {
+  const img = await loadImageElement(url);
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth || 1;
+  canvas.height = img.naturalHeight || 1;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Không thể tạo canvas copy ảnh.');
+  ctx.drawImage(img, 0, 0);
+  const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return {
+    width: canvas.width,
+    height: canvas.height,
+    rgba: new Uint8Array(data.data),
+  };
+}
+
+/**
+ * Flatten the clean snapshot crop plus any vector annotations into raw PNG bytes,
+ * a Blob ObjectURL (zero Base64 string inflation), and raw RGBA8 bytes.
  */
 export async function compositeAnnotatedCrop(
   snapshotUrl: string | null,
@@ -184,8 +206,17 @@ export async function compositeAnnotatedCrop(
   }
 
   const imageData = ctx.getImageData(0, 0, width, height);
+  const pngBlob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error('Không thể mã hóa PNG vùng ảnh.'))),
+      'image/png',
+    );
+  });
+  const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
+  const objectUrl = URL.createObjectURL(pngBlob);
   return {
-    dataUrl: canvas.toDataURL('image/png'),
+    pngBytes,
+    objectUrl,
     width,
     height,
     rgba: new Uint8Array(imageData.data),

@@ -19,6 +19,8 @@ export function useDraggable({
   const offsetRef = useRef<Point2D>({ x: 0, y: 0 });
   const draggingRef = useRef(false);
   const movedDistanceRef = useRef(0);
+  const rafIdRef = useRef<number | null>(null);
+  const latestCursorRef = useRef<Point2D | null>(null);
 
   useEffect(() => {
     setPos(initialPos);
@@ -26,25 +28,47 @@ export function useDraggable({
   }, [initialPos.x, initialPos.y]);
 
   useEffect(() => {
-    const handlePointerMove = (event: PointerEvent) => {
-      if (!draggingRef.current) return;
-      const dx = event.clientX - startCursorRef.current.x;
-      const dy = event.clientY - startCursorRef.current.y;
+    const flushFrame = () => {
+      rafIdRef.current = null;
+      if (!draggingRef.current || !latestCursorRef.current) return;
+      const cursor = latestCursorRef.current;
+      const dx = cursor.x - startCursorRef.current.x;
+      const dy = cursor.y - startCursorRef.current.y;
       movedDistanceRef.current = Math.max(
         movedDistanceRef.current,
         Math.hypot(dx, dy),
       );
       const nextPos = {
-        x: event.clientX - offsetRef.current.x,
-        y: event.clientY - offsetRef.current.y,
+        x: Math.round(cursor.x - offsetRef.current.x),
+        y: Math.round(cursor.y - offsetRef.current.y),
       };
       posRef.current = nextPos;
       setPos(nextPos);
     };
 
+    const handlePointerMove = (event: PointerEvent) => {
+      if (!draggingRef.current) return;
+      latestCursorRef.current = { x: event.clientX, y: event.clientY };
+      if (rafIdRef.current === null) {
+        rafIdRef.current = window.requestAnimationFrame(flushFrame);
+      }
+    };
+
     const finishDrag = () => {
       if (!draggingRef.current) return;
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      if (latestCursorRef.current) {
+        posRef.current = {
+          x: Math.round(latestCursorRef.current.x - offsetRef.current.x),
+          y: Math.round(latestCursorRef.current.y - offsetRef.current.y),
+        };
+        setPos(posRef.current);
+      }
       draggingRef.current = false;
+      latestCursorRef.current = null;
       onDraggingChange?.(false);
       if (movedDistanceRef.current > 2) {
         onPositionChange?.(posRef.current);
@@ -56,17 +80,31 @@ export function useDraggable({
     window.addEventListener('pointercancel', finishDrag);
 
     return () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', finishDrag);
       window.removeEventListener('pointercancel', finishDrag);
     };
   }, [onDraggingChange, onPositionChange]);
 
-  const startDrag = (event: React.MouseEvent<HTMLElement> | React.PointerEvent<HTMLElement>) => {
+  const startDrag = (
+    event: React.MouseEvent<HTMLElement> | React.PointerEvent<HTMLElement>,
+  ) => {
     if (event.button !== 0) return;
+    if ('pointerId' in event) {
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore synthetic events
+      }
+    }
     draggingRef.current = true;
     movedDistanceRef.current = 0;
     startCursorRef.current = { x: event.clientX, y: event.clientY };
+    latestCursorRef.current = { x: event.clientX, y: event.clientY };
     offsetRef.current = {
       x: event.clientX - posRef.current.x,
       y: event.clientY - posRef.current.y,

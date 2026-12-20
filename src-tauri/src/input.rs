@@ -1,5 +1,75 @@
 use serde::{Deserialize, Serialize};
 
+/// Centralized input automation timing constants.
+/// Paste hold values respect the 30–50 ms reliability floor required by desktop `.exe` targets (e.g., J&T JMS PC).
+pub mod timing {
+    pub const CLIPBOARD_SETTLE_MS: u64 = 100;
+    pub const PRE_KEY_RELEASE_MS: u64 = 10;
+    pub const CTRL_HOLD_MS: u64 = 35;
+    pub const V_HOLD_MS: u64 = 35;
+    pub const POST_COMBO_RELEASE_MS: u64 = 12;
+    pub const AFTER_PASTE_KEY_DELAY_MS: u64 = 35;
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub const KEY_MOD_HOLD_MS: u64 = 25;
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub const DOUBLE_CLICK_GAP_MS: u64 = 50;
+    pub const CLICK_DEFAULT_HOLD_MS: u64 = 50;
+    pub const RECORD_CLICK_PRE_MS: u64 = 30;
+    pub const RECORD_CLICK_POST_MS: u64 = 50;
+    pub const TYPE_CHAR_HOLD_MS: u64 = 10;
+    pub const TYPE_CHAR_GAP_MS: u64 = 10;
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub const RESTORE_FG_POLL_MS: u64 = 8;
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub const RESTORE_FG_MAX_MS: u64 = 80;
+}
+
+/// Chunk segment emitted by `split_type_chunks` for batched Linux `xdotool type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeChunk {
+    Text(String),
+    Enter,
+    Tab,
+}
+
+/// Split text into interruptible chunks at `\n` / `\t` boundaries (capped at `max_chunk_chars`)
+/// so Linux `xdotool` types whole codes in 1 process instead of spawning per character.
+#[allow(dead_code)]
+pub fn split_type_chunks(text: &str, max_chunk_chars: usize) -> Vec<TypeChunk> {
+    let limit = max_chunk_chars.max(1);
+    let mut chunks = Vec::new();
+    let mut buf = String::new();
+    let mut buf_chars = 0usize;
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            if !buf.is_empty() {
+                chunks.push(TypeChunk::Text(std::mem::take(&mut buf)));
+                buf_chars = 0;
+            }
+            chunks.push(TypeChunk::Enter);
+        } else if ch == '\t' {
+            if !buf.is_empty() {
+                chunks.push(TypeChunk::Text(std::mem::take(&mut buf)));
+                buf_chars = 0;
+            }
+            chunks.push(TypeChunk::Tab);
+        } else {
+            buf.push(ch);
+            buf_chars += 1;
+            if buf_chars >= limit {
+                chunks.push(TypeChunk::Text(std::mem::take(&mut buf)));
+                buf_chars = 0;
+            }
+        }
+    }
+
+    if !buf.is_empty() {
+        chunks.push(TypeChunk::Text(buf));
+    }
+    chunks
+}
+
 /// Supported mouse click kinds for macro steps.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -339,7 +409,15 @@ mod os_impl {
         unsafe {
             EnumWindows(Some(enum_proc), &mut search as *mut SearchState as LPARAM);
             if !search.found.is_null() && SetForegroundWindow(search.found) != 0 {
-                sleep(Duration::from_millis(80));
+                let start = std::time::Instant::now();
+                let max_wait = Duration::from_millis(super::timing::RESTORE_FG_MAX_MS);
+                let poll = Duration::from_millis(super::timing::RESTORE_FG_POLL_MS);
+                while start.elapsed() < max_wait {
+                    if GetForegroundWindow() == search.found {
+                        break;
+                    }
+                    sleep(poll);
+                }
                 return Ok(true);
             }
         }
@@ -419,7 +497,7 @@ mod os_impl {
                 if !send_mouse_button(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_ms, wait_fn)? {
                     return Ok(false);
                 }
-                if !wait_fn(50) {
+                if !wait_fn(super::timing::DOUBLE_CLICK_GAP_MS) {
                     return Ok(false);
                 }
                 send_mouse_button(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_ms, wait_fn)
@@ -427,32 +505,32 @@ mod os_impl {
         }
     }
 
-    /// Safe sequential `Ctrl+V`: clear stale modifiers -> Ctrl down (40ms) -> V down (40ms) -> V up -> Ctrl up.
+    /// Safe sequential `Ctrl+V`: clear stale modifiers -> Ctrl down -> V down -> V up -> Ctrl up.
     pub fn send_paste_ctrl_v_safe(
         wait_fn: &mut dyn FnMut(u64) -> bool,
     ) -> Result<bool, String> {
         const VK_V: u16 = 0x56;
 
         release_all_modifiers();
-        if !wait_fn(10) {
+        if !wait_fn(super::timing::PRE_KEY_RELEASE_MS) {
             return Ok(false);
         }
 
         let _guard = WinModifierGuard;
 
         send_single_input(&make_vk_input(VK_LCONTROL, false, false), "Ctrl down")?;
-        if !wait_fn(40) {
+        if !wait_fn(super::timing::CTRL_HOLD_MS) {
             return Ok(false);
         }
 
         send_single_input(&make_vk_input(VK_V, false, false), "V down")?;
-        let held_ok = wait_fn(40);
+        let held_ok = wait_fn(super::timing::V_HOLD_MS);
         let _ = send_single_input(&make_vk_input(VK_V, true, false), "V up");
         if !held_ok {
             return Ok(false);
         }
 
-        let _ = wait_fn(15);
+        let _ = wait_fn(super::timing::POST_COMBO_RELEASE_MS);
         send_single_input(&make_vk_input(VK_LCONTROL, true, false), "Ctrl up")?;
         Ok(true)
     }
@@ -463,7 +541,7 @@ mod os_impl {
         wait_fn: &mut dyn FnMut(u64) -> bool,
     ) -> Result<bool, String> {
         release_all_modifiers();
-        if !wait_fn(10) {
+        if !wait_fn(super::timing::PRE_KEY_RELEASE_MS) {
             return Ok(false);
         }
 
@@ -477,7 +555,7 @@ mod os_impl {
             if ch.is_ascii_digit() {
                 let vk = ch as u16;
                 send_single_input(&make_vk_input(vk, false, false), "Digit down")?;
-                let ok = wait_fn(12);
+                let ok = wait_fn(super::timing::TYPE_CHAR_HOLD_MS);
                 let _ = send_single_input(&make_vk_input(vk, true, false), "Digit up");
                 if !ok {
                     return Ok(false);
@@ -485,7 +563,7 @@ mod os_impl {
             } else if ch.is_ascii_lowercase() {
                 let vk = ch.to_ascii_uppercase() as u16;
                 send_single_input(&make_vk_input(vk, false, false), "Char down")?;
-                let ok = wait_fn(12);
+                let ok = wait_fn(super::timing::TYPE_CHAR_HOLD_MS);
                 let _ = send_single_input(&make_vk_input(vk, true, false), "Char up");
                 if !ok {
                     return Ok(false);
@@ -493,11 +571,11 @@ mod os_impl {
             } else if ch.is_ascii_uppercase() {
                 let vk = ch as u16;
                 send_single_input(&make_vk_input(VK_LSHIFT, false, false), "Shift down")?;
-                if !wait_fn(10) {
+                if !wait_fn(super::timing::TYPE_CHAR_HOLD_MS) {
                     return Ok(false);
                 }
                 send_single_input(&make_vk_input(vk, false, false), "Upper char down")?;
-                let ok = wait_fn(12);
+                let ok = wait_fn(super::timing::TYPE_CHAR_HOLD_MS);
                 let _ = send_single_input(&make_vk_input(vk, true, false), "Upper char up");
                 let _ = send_single_input(&make_vk_input(VK_LSHIFT, true, false), "Shift up");
                 if !ok {
@@ -505,14 +583,14 @@ mod os_impl {
                 }
             } else if ch == '\n' {
                 send_single_input(&make_vk_input(VK_RETURN, false, false), "Enter down")?;
-                let ok = wait_fn(15);
+                let ok = wait_fn(super::timing::TYPE_CHAR_HOLD_MS);
                 let _ = send_single_input(&make_vk_input(VK_RETURN, true, false), "Enter up");
                 if !ok {
                     return Ok(false);
                 }
             } else if ch == '\t' {
                 send_single_input(&make_vk_input(VK_TAB, false, false), "Tab down")?;
-                let ok = wait_fn(15);
+                let ok = wait_fn(super::timing::TYPE_CHAR_HOLD_MS);
                 let _ = send_single_input(&make_vk_input(VK_TAB, true, false), "Tab up");
                 if !ok {
                     return Ok(false);
@@ -522,7 +600,7 @@ mod os_impl {
                 let units = ch.encode_utf16(&mut utf16);
                 for &unit in units.iter() {
                     send_single_input(&make_unicode_input(unit, false), "Unicode down")?;
-                    let ok = wait_fn(10);
+                    let ok = wait_fn(super::timing::TYPE_CHAR_HOLD_MS);
                     let _ = send_single_input(&make_unicode_input(unit, true), "Unicode up");
                     if !ok {
                         return Ok(false);
@@ -530,7 +608,7 @@ mod os_impl {
                 }
             }
 
-            if !wait_fn(12) {
+            if !wait_fn(super::timing::TYPE_CHAR_GAP_MS) {
                 return Ok(false);
             }
         }
@@ -605,7 +683,7 @@ mod os_impl {
         let (main_vk, main_ext) = key_name_to_vk(&main_key)?;
 
         release_all_modifiers();
-        if !wait_fn(10) {
+        if !wait_fn(super::timing::PRE_KEY_RELEASE_MS) {
             return Ok(false);
         }
 
@@ -628,7 +706,7 @@ mod os_impl {
         for &(vk, ext) in &mods {
             send_single_input(&make_vk_input(vk, false, ext), "Modifier down")?;
         }
-        if !mods.is_empty() && !wait_fn(25) {
+        if !mods.is_empty() && !wait_fn(super::timing::KEY_MOD_HOLD_MS) {
             return Ok(false);
         }
 
@@ -637,7 +715,7 @@ mod os_impl {
         let _ = send_single_input(&make_vk_input(main_vk, true, main_ext), "Key up");
 
         if !mods.is_empty() {
-            let _ = wait_fn(15);
+            let _ = wait_fn(super::timing::POST_COMBO_RELEASE_MS);
             for &(vk, ext) in mods.iter().rev() {
                 let _ = send_single_input(&make_vk_input(vk, true, ext), "Modifier up");
             }
@@ -733,7 +811,8 @@ mod os_impl {
                 cmd.args(["click", "1"]);
             }
             ClickKind::Double => {
-                cmd.args(["click", "--repeat", "2", "--delay", "50", "1"]);
+                let gap = super::timing::DOUBLE_CLICK_GAP_MS.to_string();
+                cmd.args(["click", "--repeat", "2", "--delay", &gap, "1"]);
             }
             ClickKind::Right => {
                 cmd.args(["click", "3"]);
@@ -755,24 +834,24 @@ mod os_impl {
     ) -> Result<bool, String> {
         ensure_x11_session()?;
         release_all_modifiers();
-        if !wait_fn(10) {
+        if !wait_fn(super::timing::PRE_KEY_RELEASE_MS) {
             return Ok(false);
         }
 
         let _guard = LinuxModifierGuard;
         run_xdotool(&["keydown", "--clearmodifiers", "Control_L"])?;
-        if !wait_fn(40) {
+        if !wait_fn(super::timing::CTRL_HOLD_MS) {
             return Ok(false);
         }
 
         run_xdotool(&["keydown", "v"])?;
-        let held_ok = wait_fn(40);
+        let held_ok = wait_fn(super::timing::V_HOLD_MS);
         let _ = run_xdotool(&["keyup", "v"]);
         if !held_ok {
             return Ok(false);
         }
 
-        let _ = wait_fn(15);
+        let _ = wait_fn(super::timing::POST_COMBO_RELEASE_MS);
         run_xdotool(&["keyup", "Control_L"])?;
         Ok(true)
     }
@@ -783,24 +862,28 @@ mod os_impl {
     ) -> Result<bool, String> {
         ensure_x11_session()?;
         release_all_modifiers();
-        if !wait_fn(10) {
+        if !wait_fn(super::timing::PRE_KEY_RELEASE_MS) {
             return Ok(false);
         }
 
         let _guard = LinuxModifierGuard;
-        for ch in text.chars() {
+        let delay_str = super::timing::TYPE_CHAR_HOLD_MS.to_string();
+        for chunk in super::split_type_chunks(text, 16) {
             if !wait_fn(0) {
                 return Ok(false);
             }
-            if ch == '\n' {
-                run_xdotool(&["key", "--clearmodifiers", "Return"])?;
-            } else if ch == '\t' {
-                run_xdotool(&["key", "--clearmodifiers", "Tab"])?;
-            } else {
-                let s = ch.to_string();
-                run_xdotool(&["type", "--clearmodifiers", "--delay", "12", "--", &s])?;
+            match chunk {
+                super::TypeChunk::Enter => {
+                    run_xdotool(&["key", "--clearmodifiers", "Return"])?;
+                }
+                super::TypeChunk::Tab => {
+                    run_xdotool(&["key", "--clearmodifiers", "Tab"])?;
+                }
+                super::TypeChunk::Text(s) => {
+                    run_xdotool(&["type", "--clearmodifiers", "--delay", &delay_str, "--", &s])?;
+                }
             }
-            if !wait_fn(10) {
+            if !wait_fn(super::timing::TYPE_CHAR_GAP_MS) {
                 return Ok(false);
             }
         }
@@ -963,7 +1046,13 @@ pub fn click_at(x: i32, y: i32) -> Result<(), String> {
         }
         true
     };
-    let _ = perform_click_cancellable(x, y, ClickKind::Single, 50, &mut never_cancel)?;
+    let _ = perform_click_cancellable(
+        x,
+        y,
+        ClickKind::Single,
+        timing::CLICK_DEFAULT_HOLD_MS,
+        &mut never_cancel,
+    )?;
     Ok(())
 }
 
@@ -1001,5 +1090,29 @@ mod tests {
         assert!(is_none_key_combo("Không"));
         assert!(is_none_key_combo("None"));
         assert!(parse_key_combo("F12").is_ok());
+    }
+
+    #[test]
+    fn timing_constants_respect_safe_paste_floor() {
+        assert!((30..=50).contains(&timing::CTRL_HOLD_MS));
+        assert!((30..=50).contains(&timing::V_HOLD_MS));
+        assert!(timing::CLIPBOARD_SETTLE_MS >= 80);
+        assert!(timing::RESTORE_FG_POLL_MS < timing::RESTORE_FG_MAX_MS);
+    }
+
+    #[test]
+    fn split_type_chunks_preserves_newlines_tabs_and_chunk_limit() {
+        let chunks = split_type_chunks("812345678901\tOK\n12345678901234567890", 16);
+        assert_eq!(
+            chunks,
+            vec![
+                TypeChunk::Text("812345678901".to_string()),
+                TypeChunk::Tab,
+                TypeChunk::Text("OK".to_string()),
+                TypeChunk::Enter,
+                TypeChunk::Text("1234567890123456".to_string()),
+                TypeChunk::Text("7890".to_string()),
+            ]
+        );
     }
 }

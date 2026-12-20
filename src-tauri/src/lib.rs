@@ -459,9 +459,9 @@ async fn record_click(
     set_window_click_through(&window, true)?;
 
     let click_result = tauri::async_runtime::spawn_blocking(move || {
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(input::timing::RECORD_CLICK_PRE_MS));
         let res = input::click_at(x, y);
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(input::timing::RECORD_CLICK_POST_MS));
         res
     })
     .await
@@ -566,13 +566,17 @@ async fn paste_next_from_queue(
             if mode_clone == "type_text" {
                 let _ = input::type_text_interruptible(&code_for_type, &mut never_cancel)?;
             } else {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(input::timing::CLIPBOARD_SETTLE_MS));
                 let _ = input::send_paste_ctrl_v_safe(&mut never_cancel)?;
             }
 
             if !input::is_none_key_combo(&after_key_clone) {
-                std::thread::sleep(Duration::from_millis(40));
-                let _ = input::send_key_combo(&after_key_clone, 40, &mut never_cancel)?;
+                std::thread::sleep(Duration::from_millis(input::timing::AFTER_PASTE_KEY_DELAY_MS));
+                let _ = input::send_key_combo(
+                    &after_key_clone,
+                    input::timing::AFTER_PASTE_KEY_DELAY_MS,
+                    &mut never_cancel,
+                )?;
             }
             Ok(())
         })
@@ -1154,7 +1158,16 @@ pub fn run() {
             load_macro
         ]);
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("Error running Coordinate Auto-Clicker: {err}");
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|_handle, event| {
+                if matches!(event, tauri::RunEvent::Exit) {
+                    ocr::shutdown_warm_worker();
+                }
+            });
+        }
+        Err(err) => {
+            eprintln!("Error running Coordinate Auto-Clicker: {err}");
+        }
     }
 }

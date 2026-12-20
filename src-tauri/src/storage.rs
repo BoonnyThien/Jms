@@ -1,7 +1,156 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{create_dir_all, read_to_string, write};
-use std::path::PathBuf;
+use std::fs::{copy, create_dir_all, read_to_string, remove_file, rename, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
+
+static STORAGE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn storage_mutex() -> &'static Mutex<()> {
+    STORAGE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = remove_file(&self.0);
+        }
+    }
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".tmp.{pid}.{seq}"));
+    path.with_file_name(name)
+}
+
+/// Atomically persist JSON via sibling temp file -> `sync_all` -> `.bak` backup -> `rename`.
+pub fn write_json_atomic<T: Serialize>(
+    path: &Path,
+    value: &T,
+    pretty: bool,
+) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let content = if pretty {
+        serde_json::to_vec_pretty(value)
+    } else {
+        serde_json::to_vec(value)
+    }
+    .map_err(|err| format!("Failed to serialize {name}: {err}"))?;
+
+    let _guard = storage_mutex()
+        .lock()
+        .map_err(|_| "Storage write lock poisoned".to_string())?;
+
+    if let Some(parent) = path.parent() {
+        create_dir_all(parent)
+            .map_err(|err| format!("Failed to create storage directory: {err}"))?;
+    }
+
+    let tmp_path = temp_path_for(path);
+    let tmp_guard = TempFileGuard(tmp_path.clone());
+    {
+        let mut file = File::create(&tmp_path)
+            .map_err(|err| format!("Failed to create temp file for {name}: {err}"))?;
+        file.write_all(&content)
+            .map_err(|err| format!("Failed to write temp file for {name}: {err}"))?;
+        file.sync_all()
+            .map_err(|err| format!("Failed to sync temp file for {name}: {err}"))?;
+    }
+
+    // Keep last valid version as `<file>.bak` for crash/corruption recovery.
+    if path.exists() {
+        if let Ok(existing) = read_to_string(path) {
+            if serde_json::from_str::<serde_json::Value>(&existing).is_ok() {
+                let _ = copy(path, backup_path_for(path));
+            }
+        }
+    }
+
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match rename(&tmp_path, path) {
+            Ok(()) => {
+                std::mem::forget(tmp_guard);
+                return Ok(());
+            }
+            Err(err) => {
+                let retryable = matches!(err.raw_os_error(), Some(5) | Some(32));
+                last_err = Some(err);
+                if retryable && attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    Err(format!(
+        "Failed to finalize atomic write for {name}: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
+}
+
+/// Read JSON from `path`, falling back to `<file>.bak` when primary file is corrupted.
+/// Returns `Ok(Some((value, recovered_from_backup)))` or `Ok(None)` when missing.
+pub fn read_json_with_backup<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+) -> Result<Option<(T, bool)>, String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+
+    let primary_err = if path.exists() {
+        match read_to_string(path) {
+            Ok(content) => match serde_json::from_str::<T>(&content) {
+                Ok(parsed) => return Ok(Some((parsed, false))),
+                Err(err) => Some(format!("Invalid JSON in {name}: {err}")),
+            },
+            Err(err) => Some(format!("Failed to read {name}: {err}")),
+        }
+    } else {
+        None
+    };
+
+    let bak = backup_path_for(path);
+    if bak.exists() {
+        if let Ok(content) = read_to_string(&bak) {
+            if let Ok(parsed) = serde_json::from_str::<T>(&content) {
+                return Ok(Some((parsed, true)));
+            }
+        }
+    }
+
+    match primary_err {
+        Some(err) => Err(err),
+        None => Ok(None),
+    }
+}
 
 /// Floating widget screen coordinates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,20 +359,29 @@ fn load_json_or_default<T: for<'de> Deserialize<'de> + Default>(
     filename: &str,
 ) -> Result<T, String> {
     let path = ensure_app_data_dir(app)?.join(filename);
-    if !path.exists() {
-        return Ok(T::default());
+    match read_json_with_backup::<T>(&path)? {
+        Some((value, recovered)) => {
+            if recovered {
+                crate::logger::append_log(
+                    app,
+                    "WARN",
+                    &format!("Recovered {filename} from .bak backup after primary read/parse error"),
+                );
+            }
+            Ok(value)
+        }
+        None => Ok(T::default()),
     }
-    let content =
-        read_to_string(&path).map_err(|err| format!("Failed to read {filename}: {err}"))?;
-    serde_json::from_str::<T>(&content)
-        .map_err(|err| format!("Invalid JSON in {filename}: {err}"))
 }
 
-fn save_json<T: Serialize>(app: &AppHandle, filename: &str, value: &T) -> Result<(), String> {
+fn save_json<T: Serialize>(
+    app: &AppHandle,
+    filename: &str,
+    value: &T,
+    pretty: bool,
+) -> Result<(), String> {
     let path = ensure_app_data_dir(app)?.join(filename);
-    let content = serde_json::to_string_pretty(value)
-        .map_err(|err| format!("Failed to serialize {filename}: {err}"))?;
-    write(&path, content).map_err(|err| format!("Failed to write {filename}: {err}"))
+    write_json_atomic(&path, value, pretty)
 }
 
 pub fn load_settings(app: &AppHandle) -> Result<AppSettings, String> {
@@ -231,16 +389,19 @@ pub fn load_settings(app: &AppHandle) -> Result<AppSettings, String> {
 }
 
 pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
-    save_json(app, "settings.json", settings)
+    save_json(app, "settings.json", settings, true)
 }
 
 pub fn load_layout(app: &AppHandle) -> Result<LayoutConfig, String> {
     let path = ensure_app_data_dir(app)?.join("layout.json");
-    if path.exists() {
-        let content =
-            read_to_string(&path).map_err(|err| format!("Failed to read layout.json: {err}"))?;
-        let mut config = serde_json::from_str::<LayoutConfig>(&content)
-            .map_err(|err| format!("Invalid JSON in layout.json: {err}"))?;
+    if let Some((mut config, recovered)) = read_json_with_backup::<LayoutConfig>(&path)? {
+        if recovered {
+            crate::logger::append_log(
+                app,
+                "WARN",
+                "Recovered layout.json from .bak backup after primary read/parse error",
+            );
+        }
         normalize_layout(&mut config);
         return Ok(config);
     }
@@ -261,7 +422,7 @@ pub fn load_layout(app: &AppHandle) -> Result<LayoutConfig, String> {
 pub fn save_layout(app: &AppHandle, layout: &LayoutConfig) -> Result<(), String> {
     let mut normalized = layout.clone();
     normalize_layout(&mut normalized);
-    save_json(app, "layout.json", &normalized)
+    save_json(app, "layout.json", &normalized, true)
 }
 
 fn normalize_layout(layout: &mut LayoutConfig) {
@@ -292,7 +453,8 @@ pub fn load_code_queue(app: &AppHandle) -> Result<CodeQueueState, String> {
 }
 
 pub fn save_code_queue(app: &AppHandle, queue: &CodeQueueState) -> Result<(), String> {
-    save_json(app, "code_queue.json", queue)
+    let pretty = queue.list1.len() + queue.list2.len() <= 50;
+    save_json(app, "code_queue.json", queue, pretty)
 }
 
 pub fn macro_history_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -304,7 +466,8 @@ pub fn load_macro_history(app: &AppHandle) -> Result<Vec<MacroHistoryItem>, Stri
 }
 
 pub fn save_macro_history(app: &AppHandle, items: &[MacroHistoryItem]) -> Result<(), String> {
-    save_json(app, "macro_history.json", &items)
+    let pretty = items.len() <= 20;
+    save_json(app, "macro_history.json", &items, pretty)
 }
 
 #[cfg(test)]
@@ -356,5 +519,75 @@ mod tests {
         reset_full_batch(&mut queue);
         assert!(queue.list2.is_empty());
         assert_eq!(queue.list1, vec!["001", "002", "003", "004", "005"]);
+    }
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("jms_storage_test_{tag}_{ts}"));
+        create_dir_all(&dir).expect("temp dir should be created");
+        dir
+    }
+
+    #[test]
+    fn write_json_atomic_roundtrip_and_no_leftover_tmp() {
+        let dir = make_temp_test_dir("atomic");
+        let path = dir.join("queue.json");
+        let q1 = CodeQueueState {
+            list1: vec!["111111111111".into()],
+            list2: vec![],
+            initial_batch: vec!["111111111111".into()],
+        };
+        write_json_atomic(&path, &q1, true).expect("first atomic write succeeds");
+
+        let q2 = CodeQueueState {
+            list1: vec!["222222222222".into()],
+            list2: vec!["111111111111".into()],
+            initial_batch: vec!["111111111111".into(), "222222222222".into()],
+        };
+        write_json_atomic(&path, &q2, false).expect("overwrite atomic write succeeds");
+
+        let (loaded, recovered) = read_json_with_backup::<CodeQueueState>(&path)
+            .expect("read succeeds")
+            .expect("value exists");
+        assert!(!recovered);
+        assert_eq!(loaded.list1, vec!["222222222222"]);
+        assert!(backup_path_for(&path).exists());
+
+        let has_tmp = std::fs::read_dir(&dir)
+            .expect("read_dir ok")
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!has_tmp, "no .tmp.* file should remain after atomic rename");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_json_recovers_from_backup_when_primary_corrupted() {
+        let dir = make_temp_test_dir("bak");
+        let path = dir.join("settings.json");
+        let s1 = AppSettings {
+            run_mode: "code_paste".to_string(),
+            ..AppSettings::default()
+        };
+        let s2 = AppSettings {
+            run_mode: "click".to_string(),
+            ..AppSettings::default()
+        };
+        write_json_atomic(&path, &s1, true).expect("s1 write");
+        write_json_atomic(&path, &s2, true).expect("s2 write (creates .bak with s1)");
+
+        std::fs::write(&path, "{corrupted-json").expect("corrupt primary");
+
+        let (loaded, recovered) = read_json_with_backup::<AppSettings>(&path)
+            .expect("should recover from .bak")
+            .expect("value exists");
+        assert!(recovered);
+        assert_eq!(loaded.run_mode, "code_paste");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

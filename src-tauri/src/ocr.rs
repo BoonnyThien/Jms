@@ -3,7 +3,67 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WARM_WORKER_TTL: Duration = Duration::from_secs(60);
+
+/// Pure-Rust check determining whether a cached warm OCR worker exceeded its idle TTL.
+#[allow(dead_code)]
+pub fn is_worker_expired(last_used: Instant, now: Instant, ttl: Duration) -> bool {
+    now.saturating_duration_since(last_used) >= ttl
+}
+
+/// Fast pure-Rust grayscale contrast stretch + optional inversion for Dark Mode / low-contrast strips.
+/// Replaces the slow scalar PowerShell 5.1 pixel loop.
+#[allow(dead_code)]
+pub fn to_high_contrast_bgra(src: &CapturedImage, invert: bool) -> CapturedImage {
+    let len = src.pixels.len();
+    let mut dst = vec![0u8; len];
+    let mut min_l: u8 = 255;
+    let mut max_l: u8 = 0;
+
+    for px in src.pixels.as_chunks::<4>().0 {
+        let l = (((29 * (px[0] as u32)) + (150 * (px[1] as u32)) + (77 * (px[2] as u32))) >> 8) as u8;
+        if l < min_l {
+            min_l = l;
+        }
+        if l > max_l {
+            max_l = l;
+        }
+    }
+
+    let span = (max_l.saturating_sub(min_l)).max(1) as f32;
+    let min_f = min_l as f32;
+
+    for (sp, dp) in src
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let l = (((29 * (sp[0] as u32)) + (150 * (sp[1] as u32)) + (77 * (sp[2] as u32))) >> 8) as f32;
+        let mut norm = (l - min_f) / span;
+        if invert {
+            norm = 1.0 - norm;
+        }
+        norm = ((norm - 0.5) * 1.45 + 0.5).clamp(0.0, 1.0);
+        let v = (norm * 255.0).round() as u8;
+        dp[0] = v;
+        dp[1] = v;
+        dp[2] = v;
+        dp[3] = 255;
+    }
+
+    CapturedImage {
+        width: src.width,
+        height: src.height,
+        origin_x: src.origin_x,
+        origin_y: src.origin_y,
+        pixels: dst,
+    }
+}
 
 #[cfg(not(target_os = "windows"))]
 const DEFAULT_MAX_OCR_DIM: u32 = 3200;
@@ -1267,6 +1327,9 @@ fn merge_strip_results(
     (merged, all_words)
 }
 
+const MAX_PPM_DIM: u32 = 16_384;
+const MAX_PPM_PIXELS: usize = 64_000_000;
+
 /// Parse binary PPM (`P6`) bytes emitted by `grim -t ppm -` / `import ... ppm:-`.
 pub fn parse_ppm_p6(bytes: &[u8]) -> Result<CapturedImage, String> {
     let mut i = 0usize;
@@ -1306,24 +1369,57 @@ pub fn parse_ppm_p6(bytes: &[u8]) -> Result<CapturedImage, String> {
         .map_err(|_| "Maxval PPM không hợp lệ.".to_string())?
         .parse()
         .map_err(|_| "Maxval PPM không phải số.".to_string())?;
+    if width == 0 || height == 0 {
+        return Err("Kích thước ảnh PPM phải lớn hơn 0.".to_string());
+    }
+    if width > MAX_PPM_DIM || height > MAX_PPM_DIM {
+        return Err(format!(
+            "Kích thước ảnh PPM vượt giới hạn an toàn ({width}×{height} > {MAX_PPM_DIM})."
+        ));
+    }
     if maxval != 255 {
         return Err(format!("Chỉ hỗ trợ PPM 8-bit (maxval=255), nhận {maxval}."));
     }
 
-    // Consume the single whitespace separator byte after maxval.
-    if i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "Số pixel PPM vượt giới hạn.".to_string())?;
+    if pixel_count > MAX_PPM_PIXELS {
+        return Err("Dung lượng ảnh PPM vượt quá ngưỡng an toàn 64M pixel.".to_string());
+    }
+    let rgb_len = pixel_count
+        .checked_mul(3)
+        .ok_or_else(|| "Kích thước byte RGB PPM vượt giới hạn.".to_string())?;
+    let bgra_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "Kích thước byte BGRA PPM vượt giới hạn.".to_string())?;
+
+    // Skip optional header comments directly after maxval before the separator whitespace.
+    while i < bytes.len() && bytes[i] == b'#' {
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'\n' {
+            i += 1;
+        }
     }
 
-    let rgb_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|v| v.checked_mul(3))
-        .ok_or_else(|| "Kích thước ảnh PPM vượt giới hạn.".to_string())?;
+    // Consume the separator whitespace (handle CRLF only when remaining length matches `rgb_len`
+    // so a legitimate leading pixel byte 0x0A is never stripped).
+    if i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        let is_crlf_sep = bytes.get(i..i.saturating_add(2)) == Some(b"\r\n")
+            && bytes.len().saturating_sub(i.saturating_add(2)) == rgb_len;
+        i = i.saturating_add(if is_crlf_sep { 2 } else { 1 });
+    }
+
+    let end = i
+        .checked_add(rgb_len)
+        .ok_or_else(|| "Vị trí kết thúc pixel PPM tràn số.".to_string())?;
     let rgb = bytes
-        .get(i..i + rgb_len)
+        .get(i..end)
         .ok_or_else(|| "Dữ liệu pixel PPM bị cắt cụt.".to_string())?;
 
-    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    let mut bgra = Vec::with_capacity(bgra_len);
     for px in rgb.as_chunks::<3>().0 {
         bgra.push(px[2]); // B
         bgra.push(px[1]); // G
@@ -1449,6 +1545,8 @@ enum WorkerMessage {
         #[serde(default, rename = "stripIndex")]
         strip_index: usize,
         #[serde(default)]
+        score: usize,
+        #[serde(default)]
         language: String,
         #[serde(default)]
         lines: Vec<RawLine>,
@@ -1476,16 +1574,19 @@ fn parse_worker_line(line: &str) -> Result<WorkerMessage, String> {
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::{
-        parse_worker_line, scale_and_pad_bgra, sample_luminance_and_edge, CapturedImage,
-        OcrRunRegistry, PlannedStrip, RawLine, WorkerMessage,
+        is_worker_expired, parse_worker_line, sample_luminance_and_edge, scale_and_pad_bgra,
+        to_high_contrast_bgra, CapturedImage, OcrRunRegistry, PlannedStrip, RawLine,
+        WorkerMessage, WARM_WORKER_TTL,
     };
     use core::ffi::c_void;
+    use std::collections::VecDeque;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::{Child, Command, Stdio};
-    use std::sync::{Arc, Mutex};
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Instant;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const SRCCOPY: u32 = 0x00CC_0020;
@@ -1787,30 +1888,6 @@ function Create-EngineForTag($tag) {
     return $null
 }
 
-function To-HighContrastBgra([byte[]]$src, [int]$len, [bool]$invert) {
-    [byte[]]$dst = New-Object byte[] $len
-    [byte]$minL = 255
-    [byte]$maxL = 0
-    for ($i = 0; $i -lt $len; $i += 4) {
-        [byte]$l = [byte]((29 * $src[$i] + 150 * $src[$i + 1] + 77 * $src[$i + 2]) -shr 8)
-        if ($l -lt $minL) { $minL = $l }
-        if ($l -gt $maxL) { $maxL = $l }
-    }
-    [double]$span = [Math]::Max(1.0, ($maxL - $minL))
-    for ($i = 0; $i -lt $len; $i += 4) {
-        [double]$l = (29 * $src[$i] + 150 * $src[$i + 1] + 77 * $src[$i + 2]) / 256.0
-        [double]$norm = ($l - $minL) / $span
-        if ($invert) { $norm = 1.0 - $norm }
-        $norm = [Math]::Min(1.0, [Math]::Max(0.0, ($norm - 0.5) * 1.45 + 0.5))
-        [byte]$v = [byte][Math]::Round($norm * 255.0)
-        $dst[$i] = $v
-        $dst[$i + 1] = $v
-        $dst[$i + 2] = $v
-        $dst[$i + 3] = 255
-    }
-    return ,$dst
-}
-
 function Run-OcrBgra([byte[]]$bytes, [int]$w, [int]$h, $engine) {
     $ibuf = [Windows.Security.Cryptography.CryptographicBuffer]::CreateFromByteArray($bytes)
     $softBmp = [Windows.Graphics.Imaging.SoftwareBitmap]::CreateCopyFromBuffer(
@@ -1907,7 +1984,6 @@ try {
         [int]$stripIdx = [int]$reader.ReadUInt32()
         [int]$w = [int]$reader.ReadUInt32()
         [int]$h = [int]$reader.ReadUInt32()
-        [int]$isDark = [int]$reader.ReadByte()
         [int]$langLen = [int]$reader.ReadUInt16()
         $lang = "auto"
         if ($langLen -gt 0) {
@@ -1940,45 +2016,10 @@ try {
             continue
         }
 
-        $primaryEngine = $engines[0]
-        $best = $null
-        $bestBuf = $bgraBytes
-        if ($isDark -eq 1) {
-            $invBuf = To-HighContrastBgra $bgraBytes $byteLen $true
-            $c1 = Run-OcrBgra $invBuf $w $h $primaryEngine
-            $best = $c1
-            $bestBuf = $invBuf
-            if ($best.score -lt 4) {
-                $c2 = Run-OcrBgra $bgraBytes $w $h $primaryEngine
-                if ($c2.score -gt $best.score) {
-                    $best = $c2
-                    $bestBuf = $bgraBytes
-                }
-            }
-        } else {
-            $c1 = Run-OcrBgra $bgraBytes $w $h $primaryEngine
-            $best = $c1
-            if ($best.score -lt 4) {
-                $grayBuf = To-HighContrastBgra $bgraBytes $byteLen $false
-                $c2 = Run-OcrBgra $grayBuf $w $h $primaryEngine
-                if ($c2.score -gt $best.score) {
-                    $best = $c2
-                    $bestBuf = $grayBuf
-                }
-            }
-            if ($best.score -eq 0) {
-                $invBuf = To-HighContrastBgra $bgraBytes $byteLen $true
-                $c3 = Run-OcrBgra $invBuf $w $h $primaryEngine
-                if ($c3.score -gt $best.score) {
-                    $best = $c3
-                    $bestBuf = $invBuf
-                }
-            }
-        }
-
+        $best = Run-OcrBgra $bgraBytes $w $h $engines[0]
         if ($engines.Count -gt 1) {
             for ($i = 1; $i -lt $engines.Count; $i++) {
-                $altRes = Run-OcrBgra $bestBuf $w $h $engines[$i]
+                $altRes = Run-OcrBgra $bgraBytes $w $h $engines[$i]
                 $joinedAlt = ($altRes.lines | ForEach-Object { $_.text }) -join "`n"
                 $hasUnicode = $joinedAlt -match '[^\x00-\x7F]'
                 if ($altRes.score -gt $best.score -or ($hasUnicode -and $altRes.score -ge [Math]::Max(1, $best.score - 2))) {
@@ -1990,6 +2031,7 @@ try {
         Emit-Json ([PSCustomObject]@{
             type = "strip"
             stripIndex = $stripIdx
+            score = [int]$best.score
             language = $best.language
             lines = @($best.lines)
         })
@@ -2000,7 +2042,72 @@ try {
 }
 "#;
 
+    static SCRIPT_PATH_CACHE: OnceLock<PathBuf> = OnceLock::new();
+    static WARM_WORKER: OnceLock<Mutex<Option<WarmWinWorker>>> = OnceLock::new();
+
+    struct WarmWinWorker {
+        child_slot: Arc<Mutex<Option<Child>>>,
+        stdin: ChildStdin,
+        reader: BufReader<ChildStdout>,
+        stderr_tail: Arc<Mutex<VecDeque<String>>>,
+        available_languages: Vec<String>,
+        max_image_dimension: u32,
+        last_used: Instant,
+    }
+
+    impl WarmWinWorker {
+        fn is_alive(&self) -> bool {
+            let Ok(mut slot) = self.child_slot.lock() else {
+                return false;
+            };
+            match slot.as_mut() {
+                Some(child) => matches!(child.try_wait(), Ok(None)),
+                None => false,
+            }
+        }
+
+        fn shutdown(mut self) {
+            let _ = self.stdin.write_all(b"END0");
+            let _ = self.stdin.flush();
+            drop(self.stdin);
+            if let Ok(mut slot) = self.child_slot.lock() {
+                if let Some(mut c) = slot.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        fn format_stderr_hint(&self) -> String {
+            let Ok(guard) = self.stderr_tail.lock() else {
+                return String::new();
+            };
+            if guard.is_empty() {
+                return String::new();
+            }
+            let joined = guard.iter().cloned().collect::<Vec<_>>().join(" | ");
+            format!(" [stderr: {joined}]")
+        }
+    }
+
+    fn warm_pool() -> &'static Mutex<Option<WarmWinWorker>> {
+        WARM_WORKER.get_or_init(|| Mutex::new(None))
+    }
+
+    pub fn shutdown_warm_worker() {
+        let taken = warm_pool().lock().ok().and_then(|mut g| g.take());
+        if let Some(worker) = taken {
+            worker.shutdown();
+        }
+    }
+
     fn ensure_worker_script_file(cache_dir: Option<&PathBuf>) -> Result<PathBuf, String> {
+        if let Some(cached) = SCRIPT_PATH_CACHE.get() {
+            if cached.exists() {
+                return Ok(cached.clone());
+            }
+        }
+
         let dir = match cache_dir {
             Some(d) => {
                 let _ = fs::create_dir_all(d);
@@ -2008,7 +2115,7 @@ try {
             }
             None => std::env::temp_dir(),
         };
-        let script_path = dir.join("jms_ocr_worker_v3.ps1");
+        let script_path = dir.join("jms_ocr_worker_v4.ps1");
         let mut expected = Vec::with_capacity(WINDOWS_OCR_WORKER_SCRIPT.len() + 3);
         expected.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         expected.extend_from_slice(WINDOWS_OCR_WORKER_SCRIPT.as_bytes());
@@ -2020,22 +2127,11 @@ try {
             fs::write(&script_path, &expected)
                 .map_err(|err| format!("Không thể ghi script worker OCR Windows: {err}"))?;
         }
+        let _ = SCRIPT_PATH_CACHE.set(script_path.clone());
         Ok(script_path)
     }
 
-    pub fn spawn_and_run_worker<F>(
-        cache_dir: Option<&PathBuf>,
-        crop: &CapturedImage,
-        strips_fn: impl FnOnce(u32) -> (f32, Vec<PlannedStrip>),
-        preferred_language: &str,
-        run_id: &str,
-        registry: &Arc<OcrRunRegistry>,
-        child_slot: &Arc<Mutex<Option<Child>>>,
-        mut on_strip_done: F,
-    ) -> Result<super::StripBatchOutput, String>
-    where
-        F: FnMut(usize, usize, &[String], &str),
-    {
+    fn spawn_warm_worker(cache_dir: Option<&PathBuf>) -> Result<WarmWinWorker, String> {
         let script_path = ensure_worker_script_file(cache_dir)?;
         let mut child = Command::new("powershell.exe")
             .args([
@@ -2053,7 +2149,7 @@ try {
             .spawn()
             .map_err(|err| format!("Không thể khởi chạy worker OCR Windows: {err}"))?;
 
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .ok_or_else(|| "Không thể mở stdin worker OCR.".to_string())?;
@@ -2061,12 +2157,25 @@ try {
             .stdout
             .take()
             .ok_or_else(|| "Không thể mở stdout worker OCR.".to_string())?;
-
-        if let Ok(mut slot) = child_slot.lock() {
-            *slot = Some(child);
-        }
-        if !registry.attach_child(run_id, Arc::clone(child_slot)) {
-            return Err("CANCELLED".to_string());
+        let stderr = child.stderr.take();
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(20)));
+        if let Some(err_stream) = stderr {
+            let tail_clone = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || {
+                let err_reader = BufReader::new(err_stream);
+                for line in err_reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut buf) = tail_clone.lock() {
+                        if buf.len() >= 20 {
+                            buf.pop_front();
+                        }
+                        buf.push_back(trimmed.chars().take(180).collect());
+                    }
+                }
+            });
         }
 
         let mut reader = BufReader::new(stdout);
@@ -2074,11 +2183,8 @@ try {
         reader
             .read_line(&mut line_buf)
             .map_err(|err| format!("Worker OCR không phản hồi khởi tạo: {err}"))?;
-        if registry.is_cancelled(run_id) {
-            return Err("CANCELLED".to_string());
-        }
 
-        let (available_langs, max_dim) = match parse_worker_line(&line_buf)? {
+        let (available_languages, max_image_dimension) = match parse_worker_line(&line_buf)? {
             WorkerMessage::Ready {
                 available_languages,
                 max_image_dimension,
@@ -2087,89 +2193,239 @@ try {
             _ => return Err("Phản hồi khởi tạo worker OCR không đúng định dạng.".to_string()),
         };
 
+        Ok(WarmWinWorker {
+            child_slot: Arc::new(Mutex::new(Some(child))),
+            stdin,
+            reader,
+            stderr_tail,
+            available_languages,
+            max_image_dimension,
+            last_used: Instant::now(),
+        })
+    }
+
+    fn send_frame_and_read(
+        worker: &mut WarmWinWorker,
+        strip_index: usize,
+        img: &CapturedImage,
+        lang_bytes: &[u8],
+        run_id: &str,
+        registry: &Arc<OcrRunRegistry>,
+    ) -> Result<(usize, String, Vec<RawLine>), String> {
+        let lang_len = u16::try_from(lang_bytes.len()).unwrap_or(0);
+        let byte_len = u32::try_from(img.pixels.len())
+            .map_err(|_| "Kích thước dải ảnh OCR vượt quá giới hạn.".to_string())?;
+
+        worker
+            .stdin
+            .write_all(b"JMS1")
+            .and_then(|_| worker.stdin.write_all(&(strip_index as u32).to_le_bytes()))
+            .and_then(|_| worker.stdin.write_all(&img.width.to_le_bytes()))
+            .and_then(|_| worker.stdin.write_all(&img.height.to_le_bytes()))
+            .and_then(|_| worker.stdin.write_all(&lang_len.to_le_bytes()))
+            .and_then(|_| {
+                if lang_len > 0 {
+                    worker.stdin.write_all(&lang_bytes[..lang_len as usize])
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|_| worker.stdin.write_all(&byte_len.to_le_bytes()))
+            .and_then(|_| worker.stdin.write_all(&img.pixels))
+            .and_then(|_| worker.stdin.flush())
+            .map_err(|err| {
+                if registry.is_cancelled(run_id) {
+                    "CANCELLED".to_string()
+                } else {
+                    format!(
+                        "Lỗi gửi dữ liệu ảnh tới worker OCR: {err}{}",
+                        worker.format_stderr_hint()
+                    )
+                }
+            })?;
+
+        let mut line_buf = String::new();
+        let read_res = worker.reader.read_line(&mut line_buf);
+        if registry.is_cancelled(run_id) {
+            return Err("CANCELLED".to_string());
+        }
+        read_res.map_err(|err| {
+            format!(
+                "Lỗi đọc kết quả dải OCR: {err}{}",
+                worker.format_stderr_hint()
+            )
+        })?;
+        if line_buf.trim().is_empty() {
+            return Err(format!(
+                "Worker OCR dừng đột ngột khi đang nhận diện.{}",
+                worker.format_stderr_hint()
+            ));
+        }
+
+        match parse_worker_line(&line_buf)? {
+            WorkerMessage::Strip {
+                score,
+                language,
+                lines,
+                ..
+            } => Ok((score, language, lines)),
+            WorkerMessage::Error { message } => Err(message),
+            _ => Err("Phản hồi dải OCR không hợp lệ.".to_string()),
+        }
+    }
+
+    pub fn spawn_and_run_worker<F>(
+        cache_dir: Option<&PathBuf>,
+        crop: &CapturedImage,
+        strips_fn: impl FnOnce(u32) -> (f32, Vec<PlannedStrip>),
+        preferred_language: &str,
+        run_id: &str,
+        registry: &Arc<OcrRunRegistry>,
+        mut on_strip_done: F,
+    ) -> Result<super::StripBatchOutput, String>
+    where
+        F: FnMut(usize, usize, &[String], &str),
+    {
+        // Reuse warm worker when alive and within idle TTL; otherwise recycle cleanly.
+        let mut worker = {
+            let existing = warm_pool().lock().ok().and_then(|mut g| g.take());
+            match existing {
+                Some(w)
+                    if !is_worker_expired(w.last_used, Instant::now(), WARM_WORKER_TTL)
+                        && w.is_alive() =>
+                {
+                    w
+                }
+                Some(stale) => {
+                    stale.shutdown();
+                    spawn_warm_worker(cache_dir)?
+                }
+                None => spawn_warm_worker(cache_dir)?,
+            }
+        };
+
+        if !registry.attach_child(run_id, Arc::clone(&worker.child_slot)) {
+            worker.shutdown();
+            return Err("CANCELLED".to_string());
+        }
+
+        let available_langs = worker.available_languages.clone();
         if available_langs.is_empty() {
+            registry.detach_child(run_id);
+            worker.shutdown();
             return Ok((available_langs, Vec::new(), String::new()));
         }
 
-        let (_scale, planned_strips) = strips_fn(max_dim);
+        let (_scale, planned_strips) = strips_fn(worker.max_image_dimension);
         let total_strips = planned_strips.len();
         let mut results: Vec<(PlannedStrip, Vec<RawLine>)> = Vec::with_capacity(total_strips);
         let mut chosen_lang = String::new();
         let lang_bytes = preferred_language.as_bytes();
-        let lang_len = u16::try_from(lang_bytes.len()).unwrap_or(0);
 
         for strip in planned_strips {
             if registry.is_cancelled(run_id) {
+                registry.detach_child(run_id);
+                worker.shutdown();
                 return Err("CANCELLED".to_string());
             }
 
-            let raw_strip = crop.crop_rows(strip.src_y_start, strip.src_y_end)?;
+            let raw_strip = match crop.crop_rows(strip.src_y_start, strip.src_y_end) {
+                Ok(v) => v,
+                Err(err) => {
+                    registry.detach_child(run_id);
+                    worker.last_used = Instant::now();
+                    if let Ok(mut pool) = warm_pool().lock() {
+                        *pool = Some(worker);
+                    }
+                    return Err(err);
+                }
+            };
             let (avg_lum, edge_bg) = sample_luminance_and_edge(&raw_strip);
             let prep = scale_and_pad_bgra(&raw_strip, strip.scale, strip.pad, edge_bg);
-            let is_dark: u8 = if avg_lum < 140.0 { 1 } else { 0 };
-            let byte_len = u32::try_from(prep.pixels.len())
-                .map_err(|_| "Kích thước dải ảnh OCR vượt quá giới hạn.".to_string())?;
+            let is_dark = avg_lum < 140.0;
 
-            stdin
-                .write_all(b"JMS1")
-                .and_then(|_| stdin.write_all(&(strip.index as u32).to_le_bytes()))
-                .and_then(|_| stdin.write_all(&prep.width.to_le_bytes()))
-                .and_then(|_| stdin.write_all(&prep.height.to_le_bytes()))
-                .and_then(|_| stdin.write_all(&[is_dark]))
-                .and_then(|_| stdin.write_all(&lang_len.to_le_bytes()))
-                .and_then(|_| {
-                    if lang_len > 0 {
-                        stdin.write_all(&lang_bytes[..lang_len as usize])
-                    } else {
-                        Ok(())
-                    }
-                })
-                .and_then(|_| stdin.write_all(&byte_len.to_le_bytes()))
-                .and_then(|_| stdin.write_all(&prep.pixels))
-                .and_then(|_| stdin.flush())
-                .map_err(|err| {
-                    if registry.is_cancelled(run_id) {
-                        "CANCELLED".to_string()
-                    } else {
-                        format!("Lỗi gửi dữ liệu ảnh tới worker OCR: {err}")
-                    }
-                })?;
+            let primary_alt;
+            let primary_img = if is_dark {
+                primary_alt = to_high_contrast_bgra(&prep, true);
+                &primary_alt
+            } else {
+                &prep
+            };
 
-            line_buf.clear();
-            let read_res = reader.read_line(&mut line_buf);
-            if registry.is_cancelled(run_id) {
-                return Err("CANCELLED".to_string());
-            }
-            read_res.map_err(|err| format!("Lỗi đọc kết quả dải OCR: {err}"))?;
-            if line_buf.trim().is_empty() {
-                return Err("Worker OCR dừng đột ngột khi đang nhận diện.".to_string());
-            }
-
-            match parse_worker_line(&line_buf)? {
-                WorkerMessage::Strip {
-                    language, lines, ..
-                } => {
-                    if chosen_lang.is_empty() && !language.is_empty() {
-                        chosen_lang = language.clone();
-                    }
-                    let partial: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
-                    let completed = strip.index + 1;
-                    on_strip_done(completed, total_strips, &partial, &language);
-                    results.push((strip, lines));
+            let (mut best_score, mut best_lang, mut best_lines) = match send_frame_and_read(
+                &mut worker,
+                strip.index,
+                primary_img,
+                lang_bytes,
+                run_id,
+                registry,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    registry.detach_child(run_id);
+                    worker.shutdown();
+                    return Err(err);
                 }
-                WorkerMessage::Error { message } => return Err(message),
-                _ => return Err("Phản hồi dải OCR không hợp lệ.".to_string()),
+            };
+
+            // Fast Rust-computed fallback pass when first attempt found very few characters.
+            if best_score < 4 && !registry.is_cancelled(run_id) {
+                let fallback_alt;
+                let fallback_img = if is_dark {
+                    &prep
+                } else {
+                    fallback_alt = to_high_contrast_bgra(&prep, false);
+                    &fallback_alt
+                };
+                if let Ok((s2, l2, lines2)) = send_frame_and_read(
+                    &mut worker,
+                    strip.index,
+                    fallback_img,
+                    lang_bytes,
+                    run_id,
+                    registry,
+                ) {
+                    if s2 > best_score {
+                        best_score = s2;
+                        best_lang = l2;
+                        best_lines = lines2;
+                    }
+                }
+                if best_score == 0 && !is_dark && !registry.is_cancelled(run_id) {
+                    let inv_img = to_high_contrast_bgra(&prep, true);
+                    if let Ok((s3, l3, lines3)) = send_frame_and_read(
+                        &mut worker,
+                        strip.index,
+                        &inv_img,
+                        lang_bytes,
+                        run_id,
+                        registry,
+                    ) {
+                        if s3 > best_score {
+                            best_lang = l3;
+                            best_lines = lines3;
+                        }
+                    }
+                }
             }
+
+            if chosen_lang.is_empty() && !best_lang.is_empty() {
+                chosen_lang = best_lang.clone();
+            }
+            let partial: Vec<String> = best_lines.iter().map(|l| l.text.clone()).collect();
+            on_strip_done(strip.index + 1, total_strips, &partial, &best_lang);
+            results.push((strip, best_lines));
         }
 
-        let _ = stdin.write_all(b"END0");
-        let _ = stdin.flush();
-        drop(stdin);
+        // Return healthy warm worker to pool for instant reuse on subsequent snips.
         registry.detach_child(run_id);
-        if let Ok(mut slot) = child_slot.lock() {
-            if let Some(mut c) = slot.take() {
-                let _ = c.wait();
+        worker.last_used = Instant::now();
+        if let Ok(mut pool) = warm_pool().lock() {
+            if let Some(old) = pool.replace(worker) {
+                old.shutdown();
             }
+        } else {
+            worker.shutdown();
         }
 
         Ok((available_langs, results, chosen_lang))
@@ -2201,52 +2457,96 @@ mod non_win_impl {
         }
 
         let geometry_grim = format!("{x},{y} {width}x{height}");
-        if let Ok(out) = Command::new("grim").args(["-g", &geometry_grim, "-t", "ppm", "-"]).output() {
-            if out.status.success() {
+        let mut errors: Vec<String> = Vec::new();
+        match Command::new("grim")
+            .args(["-g", &geometry_grim, "-t", "ppm", "-"])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
                 let mut img = parse_ppm_p6(&out.stdout)?;
                 img.origin_x = x;
                 img.origin_y = y;
                 return Ok(img);
             }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if !err.is_empty() {
+                    errors.push(format!("grim: {err}"));
+                }
+            }
+            Err(_) => {}
         }
 
         let geometry_magick = format!("{width}x{height}+{x}+{y}");
-        if let Ok(out) = Command::new("import")
-            .args(["-window", "root", "-crop", &geometry_magick, "ppm:-"])
-            .output()
-        {
-            if out.status.success() {
-                let mut img = parse_ppm_p6(&out.stdout)?;
-                img.origin_x = x;
-                img.origin_y = y;
-                return Ok(img);
+        for (bin, args) in [
+            (
+                "magick",
+                vec!["import", "-window", "root", "-crop", geometry_magick.as_str(), "ppm:-"],
+            ),
+            (
+                "import",
+                vec!["-window", "root", "-crop", geometry_magick.as_str(), "ppm:-"],
+            ),
+        ] {
+            match Command::new(bin).args(&args).output() {
+                Ok(out) if out.status.success() => {
+                    let mut img = parse_ppm_p6(&out.stdout)?;
+                    img.origin_x = x;
+                    img.origin_y = y;
+                    return Ok(img);
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if !err.is_empty() {
+                        errors.push(format!("{bin}: {err}"));
+                    }
+                }
+                Err(_) => {}
             }
         }
 
-        // Last-resort fallback: scrot -> temp PPM deleted automatically by RAII guard.
+        // Fallback: scrot saves PNG safely (-o overwrite), then converts via magick/convert to PPM stdout.
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let temp_path = std::env::temp_dir().join(format!("jms_ocr_fallback_{ts}.ppm"));
+        let temp_path = std::env::temp_dir().join(format!("jms_ocr_fallback_{ts}.png"));
         let _guard = TempFileGuard(temp_path.clone());
         let geometry_scrot = format!("{x},{y},{width},{height}");
         let path_str = temp_path.to_string_lossy().into_owned();
-        if let Ok(status) = Command::new("scrot").args(["-a", &geometry_scrot, &path_str]).status() {
+        if let Ok(status) = Command::new("scrot")
+            .args(["-o", "-a", &geometry_scrot, &path_str])
+            .status()
+        {
             if status.success() && temp_path.exists() {
-                let bytes = std::fs::read(&temp_path)
-                    .map_err(|err| format!("Không đọc được ảnh chụp tạm từ scrot: {err}"))?;
-                let mut img = parse_ppm_p6(&bytes)?;
-                img.origin_x = x;
-                img.origin_y = y;
-                return Ok(img);
+                for (bin, args) in [
+                    ("magick", vec![path_str.as_str(), "ppm:-"]),
+                    ("convert", vec![path_str.as_str(), "ppm:-"]),
+                ] {
+                    if let Ok(out) = Command::new(bin).args(&args).output() {
+                        if out.status.success() && out.stdout.starts_with(b"P6") {
+                            let mut img = parse_ppm_p6(&out.stdout)?;
+                            img.origin_x = x;
+                            img.origin_y = y;
+                            return Ok(img);
+                        }
+                    }
+                }
+                errors.push(
+                    "scrot đã chụp PNG nhưng thiếu ImageMagick (`magick`/`convert`) để chuyển sang PPM."
+                        .to_string(),
+                );
             }
         }
 
-        Err(
-            "Trên Linux cần cài `grim` (Wayland) hoặc `imagemagick` (`import`)/`scrot` và `tesseract` để chụp/nhận diện chữ."
-                .to_string(),
-        )
+        let detail = if errors.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", errors.join("; "))
+        };
+        Err(format!(
+            "Trên Linux cần cài `grim` (Wayland) hoặc `imagemagick` (`magick`/`import`)/`scrot` và `tesseract` để chụp/nhận diện chữ.{detail}"
+        ))
     }
 
     pub fn list_tesseract_languages() -> Vec<String> {
@@ -2337,18 +2637,26 @@ mod non_win_impl {
                 return Err("CANCELLED".to_string());
             }
 
-            let _ = stdin.write_all(&ppm_bytes);
-            let _ = stdin.flush();
-            drop(stdin);
+            // Write PPM bytes on a dedicated short-lived thread so stdout/stderr pipes drain
+            // concurrently inside `wait_with_output()` without deadlocking on large strips.
+            let writer_handle = std::thread::spawn(move || {
+                let _ = stdin.write_all(&ppm_bytes);
+                let _ = stdin.flush();
+                drop(stdin);
+            });
 
             let output = {
                 let maybe_child = child_slot.lock().ok().and_then(|mut s| s.take());
                 registry.detach_child(run_id);
                 let Some(c) = maybe_child else {
+                    let _ = writer_handle.join();
                     return Err("CANCELLED".to_string());
                 };
-                c.wait_with_output()
-                    .map_err(|err| format!("Lỗi chờ tesseract hoàn tất: {err}"))?
+                let res = c
+                    .wait_with_output()
+                    .map_err(|err| format!("Lỗi chờ tesseract hoàn tất: {err}"));
+                let _ = writer_handle.join();
+                res?
             };
 
             if registry.is_cancelled(run_id) {
@@ -2392,6 +2700,14 @@ pub fn capture_screen_region_bgra(
 #[allow(dead_code)]
 pub fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
     win_impl::virtual_screen_bounds()
+}
+
+/// Gracefully shut down any cached warm OCR worker on application exit.
+pub fn shutdown_warm_worker() {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::shutdown_warm_worker();
+    }
 }
 
 /// Execute cancellable, strip-aware OCR with incremental `ocr-progress` callbacks.
@@ -2460,7 +2776,6 @@ where
                 lang,
                 &run_id,
                 &registry,
-                &child_slot,
                 |done, total, partial, strip_lang| {
                     let pct = strip_progress_percent(done, total);
                     emit_progress(OcrProgressEvent {
@@ -2799,6 +3114,36 @@ mod tests {
     }
 
     #[test]
+    fn parse_ppm_p6_rejects_zero_dims_overflow_and_oom_cap() {
+        assert!(parse_ppm_p6(b"P6\n0 10\n255\n").is_err());
+        assert!(parse_ppm_p6(b"P6\n10 0\n255\n").is_err());
+        assert!(parse_ppm_p6(b"P6\n20000 10\n255\n").is_err());
+        assert!(parse_ppm_p6(b"P6\n10000 10000\n255\n").is_err());
+        assert!(parse_ppm_p6(b"P6\n4294967295 4294967295\n255\n").is_err());
+    }
+
+    #[test]
+    fn parse_ppm_p6_handles_header_comments_and_crlf_without_color_shift() {
+        // Case 1: comment after maxval + LF separator
+        let mut ppm_comment = b"P6 1 1 255# trailing note\n\n".to_vec();
+        ppm_comment.extend_from_slice(&[11, 22, 33]);
+        let img1 = parse_ppm_p6(&ppm_comment).expect("comment header should parse");
+        assert_eq!(&img1.pixels[0..4], &[33, 22, 11, 255]);
+
+        // Case 2: CRLF separator right before RGB payload (must skip both \r and \n)
+        let mut ppm_crlf = b"P6\r\n1 1\r\n255\r\n".to_vec();
+        ppm_crlf.extend_from_slice(&[44, 55, 66]);
+        let img2 = parse_ppm_p6(&ppm_crlf).expect("CRLF header should parse");
+        assert_eq!(&img2.pixels[0..4], &[66, 55, 44, 255]);
+
+        // Case 3: single LF separator where first red byte is legitimately 0x0A
+        let mut ppm_0a = b"P6\n1 1\n255\n".to_vec();
+        ppm_0a.extend_from_slice(&[0x0A, 0x20, 0x30]);
+        let img3 = parse_ppm_p6(&ppm_0a).expect("leading 0x0A pixel must remain intact");
+        assert_eq!(&img3.pixels[0..4], &[0x30, 0x20, 0x0A, 255]);
+    }
+
+    #[test]
     fn parses_ppm_p6_and_bmp_roundtrip_length() {
         let mut ppm = b"P6\n# comment\n2 2\n255\n".to_vec();
         ppm.extend_from_slice(&[
@@ -2841,5 +3186,33 @@ mod tests {
         )
         .expect("strip parses");
         assert!(matches!(strip, WorkerMessage::Strip { strip_index: 0, .. }));
+    }
+
+    #[test]
+    fn to_high_contrast_bgra_stretches_and_inverts_dark_mode() {
+        let img = CapturedImage {
+            width: 2,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            // Dark pixel (40) and mid-bright pixel (180)
+            pixels: vec![40, 40, 40, 255, 180, 180, 180, 255],
+        };
+        let stretched = to_high_contrast_bgra(&img, false);
+        assert_eq!(stretched.pixels.len(), 8);
+        assert!(stretched.pixels[0] < 10);
+        assert!(stretched.pixels[4] > 245);
+
+        let inverted = to_high_contrast_bgra(&img, true);
+        assert!(inverted.pixels[0] > 245);
+        assert!(inverted.pixels[4] < 10);
+    }
+
+    #[test]
+    fn warm_worker_ttl_expiration() {
+        let t0 = Instant::now();
+        assert!(!is_worker_expired(t0, t0 + Duration::from_secs(59), WARM_WORKER_TTL));
+        assert!(is_worker_expired(t0, t0 + Duration::from_secs(60), WARM_WORKER_TTL));
+        assert!(is_worker_expired(t0, t0 + Duration::from_secs(90), WARM_WORKER_TTL));
     }
 }

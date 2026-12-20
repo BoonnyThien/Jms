@@ -336,3 +336,19 @@
   ```bash
   git checkout main && git reset --hard 2466c09
   ```
+
+---
+
+## Phiên #16 — Merge `main` & Phát hành Tag `v3.2.2` (`DONE`)
+* **Thời gian:** `2026-12-20 22:05 (+07:00)`
+* **Nhánh:** `fix/ppm-16bit-depth8` $\rightarrow$ `main`
+* **Rollback To (Trước phiên):** `2466c09` (`v3.2.1`)
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * Đồng bộ nâng phiên bản lên **`3.2.2`** tại `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`.
+  * Hợp nhất fast-forward nhánh `fix/ppm-16bit-depth8` (`e6ea6d6`, `60fc0d4`) vào `main`, tạo annotated tag **`v3.2.2`** và đẩy lên `origin` để `.github/workflows/release.yml` tự động build & phát hành bản sửa lỗi OCR Linux (`-depth 8` cho mọi lệnh ImageMagick + hỗ trợ PPM `P6` 8-bit & 16-bit `maxval` `1..=65535`).
+* **Kiểm tra:** `npm run build` (`coordinate-auto-clicker@3.2.2`), `cargo clippy --offline -- -D warnings`, và `cargo test --offline --lib` (`29/29 PASS`) đạt `0` lỗi / `0` cảnh báo.
+* **Lệnh khôi phục `main` về `v3.2.1` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard 2466c09
+  ```

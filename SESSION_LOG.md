@@ -312,3 +312,27 @@
   ```bash
   git checkout main && git reset --hard 6bd5f41
   ```
+
+---
+
+## Phiên #15 — Sửa lỗi PPM 16-bit (`maxval=65535`) tiếp nối Phiên #13 / `v3.2.1` (`DONE`)
+* **Thời gian:** `2026-12-20 22:02 (+07:00)`
+* **Nhánh:** `fix/ppm-16bit-depth8` (tách từ `main` `2466c09` / `v3.2.1`)
+* **Rollback To (Trước phiên):** `2466c09` (`v3.2.1`)
+* **Checkpoint (Code):** `e6ea6d6`
+* **Trạng thái hiện tại:** `DONE` *(chưa bump version / chưa gắn tag / chưa push — chờ người dùng kiểm tra trên máy)*
+* **Tóm tắt thay đổi:**
+  * `src-tauri/src/ocr.rs`:
+    * Thêm `"-depth", "8"` ngay trước `"ppm:-"` cho toàn bộ lệnh ImageMagick: `magick import`, `import`, và nhánh fallback `scrot -o` chuyển PNG→PPM (`magick`, `convert`).
+    * Nâng cấp `parse_ppm_p6`: chấp nhận `maxval` trong dải `1..=65535` (từ chối `0` hoặc `> 65535`), giữ nguyên hardening `MAX_PPM_DIM`, `MAX_PPM_PIXELS`, `# comment`, `\r\n`, `checked_add`; thêm `consumed_comment_eol` bảo vệ byte payload đầu tiên khi có `# comment` sau `maxval`; kiểm tra payload bằng `checked_mul` (`width * height * 3 * bytes_per_sample`).
+    * Đọc 1 byte/kênh khi `maxval <= 255` (giữ nguyên khi `== 255`, scale làm tròn khi `< 255`) và 2 byte/kênh big-endian (`u16::from_be_bytes` qua `.as_chunks::<6>()`) khi `maxval > 255` (`(v >> 8) as u8` cho `65535`, `((v as u32 * 255 + maxval / 2) / maxval).min(255) as u8` cho các `maxval` khác).
+    * Bổ sung 3 unit test: `parse_ppm_p6_supports_16bit_maxval_65535_big_endian`, `parse_ppm_p6_rejects_truncated_16bit_and_invalid_maxval`, `parse_ppm_p6_handles_scaled_maxval_1000_and_255_with_comments_and_crlf`.
+* **Kiểm tra:**
+  * `cargo clippy --manifest-path src-tauri/Cargo.toml --offline -- -D warnings`: đạt `0` lỗi, `0` cảnh báo.
+  * `cargo test --manifest-path src-tauri/Cargo.toml --offline --lib`: **`29/29 PASS`** (26 test cũ + 3 test PPM mới).
+  * `git grep -n "Chỉ hỗ trợ PPM 8-bit (maxval=255)" -- src-tauri src`: `0` kết quả.
+  * Chưa thay đổi `Cargo.toml`, `tauri.conf.json`, `capabilities/*`; chưa gắn tag hay push.
+* **Lệnh khôi phục về `v3.2.1` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard 2466c09
+  ```

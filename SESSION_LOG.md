@@ -214,3 +214,28 @@
   ```bash
   git checkout main && git reset --hard f6e39bf
   ```
+
+---
+
+## Phiên #11 — Nâng cấp `002-ocr-snip`: RAM Capture, Chia dải khoảng trắng, `ocr-progress`/Hủy `runId`, Spotlight 8 handles, Whole-word, Lazy Annotation & Pin (`DONE`)
+* **Thời gian:** `2026-12-20 20:43 (+07:00)`
+* **Nhánh:** `feat/002-ocr-snip` (tách từ `origin/main` `v3.1.4` để tránh xung đột với `v3.1.3` & `v3.1.4`)
+* **Rollback To (Trước phiên):** `dade840` (`v3.1.4`)
+* **Checkpoint (Code):** `fc31a9c`
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * **Phase 0:** Tách `feat/002-ocr-snip` từ `origin/main` (`dade840`), giữ nguyên toàn bộ `v3.1.3` & `v3.1.4` (`crate-type = ["rlib"]`, `KeyComboChip` portal, `HotkeySettings` minimal scroll, `HistorySettings` DnD, per-history hotkeys).
+  * **Phase 1 (Backend OCR & `ocr-progress`):** Nâng cấp `src-tauri/src/ocr.rs` (RAM Win32 GDI FFI `BitBlt` + top-down `GetDIBits` / Linux PPM `stdout`, `OcrSessionCache`, bộ chia dải tại khoảng trắng thuần Rust có bảo vệ dấu tiếng Việt & fallback overlap/dedup, worker `Windows.Media.Ocr` nhị phân `stdin` BGRA8 / `stdout` NDJSON, `tesseract ... tsv`, `OcrRunRegistry` phát `ocr-progress` & hủy tức thì theo `runId`, cảnh báo thiếu gói Windows 10 LTSC) và đăng ký command trong `src-tauri/src/lib.rs` (giữ `copy_image_bytes` trong Rust để không sửa `capabilities/default.json`).
+  * **Phase 2–3 (Overlay, Spotlight, Whole-word & Lazy Annotation):** Tách `src/components/snip/` (`SpotlightMask.tsx`, `SelectionBox.tsx` 8 handles Pointer Events, `OcrProgressBanner.tsx`, `WordSelectionLayer.tsx`, lazy-loaded `AnnotationCanvas.tsx`), helper `src/utils/snipComposite.ts`, nâng cấp `src/components/TextSnipOverlay.tsx`, `src/App.tsx`, `src/index.css` (sửa lỗi CSS `.snip-selection-box` override `pointer-events-auto`).
+  * **Phase 4 (Pin & List 1):** Tạo `src-tauri/src/pin.rs`, `src-tauri/capabilities/pin.json` (quyền tối thiểu riêng `windows: ["pin-*"]`), `src/components/snip/PinWindowView.tsx`, `src/components/snip/PinnedCard.tsx`, rẽ nhánh label `pin-*` trong `src/main.tsx`, nối List 1 an toàn (chặn ghi khi `RUNNING`, hỗ trợ `dedupe` & `initialBatch`).
+  * **Phase 5 (Mock Web Preview & E2E):** Tạo `src/services/ocrMock.ts` (5 kịch bản `normal`/`ltsc`/`empty`/`slow`/`error`, snapshot canvas, `ocr-progress` + cancel theo `runId`, mock `PinStore`).
+* **Kiểm tra:**
+  * `npm run build` (`tsc --noEmit && vite build`): đạt `0` lỗi (`65 modules`, chunk lazy riêng `AnnotationCanvas-CmX1MCR_.js` `5.81 kB`).
+  * Headless Firefox BiDi E2E (`vite preview`): `10/10` ca đạt (`TC1..TC10`, `0` lỗi JS console).
+  * `ocr_harness` offline Rust (`cargo test --offline --lib`): `8/8 PASS` (`0` cảnh báo); `cargo check --target x86_64-pc-windows-gnu --offline`: `0` lỗi / `0` cảnh báo.
+  * Rà soát `AGENTS.md`: `0` `.unwrap()`/`.expect()` production trong `ocr.rs`/`pin.rs`; `Cargo.toml`, `tauri.conf.json`, `capabilities/default.json` không thay đổi; đối chiếu API `tauri-2.13.1` (`shadow`, `Image::new_owned`, `write_image`, `emit_to`, `ipc::Response::new`) khớp 100%.
+  * *Lưu ý:* `cargo check` toàn dự án cần gói `-dev` hệ thống (`libwebkit2gtk-4.1-dev` / `glib-2.0`); hãy xác nhận bản build đầy đủ Windows `.exe`/`.msi` & Linux `.AppImage`/`.deb` qua GitHub Actions khi push/PR.
+* **Lệnh khôi phục về `v3.1.4` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard dade840
+  ```

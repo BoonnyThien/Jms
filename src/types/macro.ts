@@ -91,11 +91,118 @@ export interface SnipRect {
   height: number;
 }
 
+export type SnipPhase =
+  | 'idle'
+  | 'selecting'
+  | 'adjusting'
+  | 'annotating'
+  | 'capturing';
+
+export type OcrEngineStatus =
+  | 'ok'
+  | 'partial_packs'
+  | 'no_packs'
+  | 'unavailable';
+
+export interface OcrWordBox {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  lineIndex: number;
+}
+
+export interface OcrLineBox {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  words: OcrWordBox[];
+}
+
 export interface OcrCaptureResult {
   text: string;
   lines: string[];
   language: string;
   availableLanguages: string[];
+  lineBoxes?: OcrLineBox[];
+  words?: OcrWordBox[];
+  engineStatus?: OcrEngineStatus;
+  missingRecommendedPacks?: string[];
+  warnings?: string[];
+  stripCount?: number;
+  elapsedMs?: number;
+  runId?: string;
+}
+
+export type OcrProgressPhase =
+  | 'capturing'
+  | 'splitting'
+  | 'recognizing'
+  | 'merging'
+  | 'done'
+  | 'cancelled'
+  | 'error';
+
+export interface OcrProgressEvent {
+  runId: string;
+  phase: OcrProgressPhase;
+  currentStrip: number;
+  totalStrips: number;
+  percent: number;
+  message: string;
+  partialLines?: string[];
+  language?: string | null;
+}
+
+export interface OcrSnapshotMeta {
+  snapshotId: string;
+  width: number;
+  height: number;
+  originX: number;
+  originY: number;
+  scaleFactor: number;
+  logicalWidth: number;
+  logicalHeight: number;
+}
+
+export interface OcrSnapshotData {
+  meta: OcrSnapshotMeta;
+  imageUrl: string;
+  revoke: () => void;
+}
+
+export type AnnotationTool =
+  | 'pen'
+  | 'arrow'
+  | 'rect'
+  | 'highlighter'
+  | 'mosaic'
+  | 'text';
+
+export interface AnnotationItem {
+  id: string;
+  tool: AnnotationTool;
+  color: string;
+  strokeWidth: number;
+  points: Point2D[];
+  text?: string;
+}
+
+export interface PinItem {
+  id: string;
+  imageDataUrl: string | null;
+  text: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  alwaysOnTop: boolean;
+  initialView: 'image' | 'text';
+  nativeWindow?: boolean;
+  createdAt: number;
 }
 
 export interface AppSettings {

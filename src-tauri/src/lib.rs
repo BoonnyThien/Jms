@@ -1,6 +1,7 @@
 mod input;
 mod logger;
 mod ocr;
+mod pin;
 mod platform;
 mod playback;
 mod storage;
@@ -27,11 +28,14 @@ pub struct ViewportPoint {
     pub y: f64,
 }
 
-/// Shared runtime state for recording, playback coordinator, and code queue.
+/// Shared runtime state for recording, playback coordinator, OCR pipeline, and code queue.
 pub struct AppState {
     is_recording: Arc<AtomicBool>,
     playback: Arc<PlaybackCoordinator>,
     code_queue: Arc<Mutex<CodeQueueState>>,
+    ocr_registry: Arc<ocr::OcrRunRegistry>,
+    ocr_snapshot: Arc<ocr::OcrSessionCache>,
+    pin_store: Arc<pin::PinStore>,
 }
 
 impl Default for AppState {
@@ -40,6 +44,9 @@ impl Default for AppState {
             is_recording: Arc::new(AtomicBool::new(false)),
             playback: Arc::new(PlaybackCoordinator::default()),
             code_queue: Arc::new(Mutex::new(CodeQueueState::default())),
+            ocr_registry: Arc::new(ocr::OcrRunRegistry::default()),
+            ocr_snapshot: Arc::new(ocr::OcrSessionCache::default()),
+            pin_store: Arc::new(pin::PinStore::default()),
         }
     }
 }
@@ -689,16 +696,210 @@ fn stop_playback(
     Ok(was_active)
 }
 
-/// Capture a logical viewport rectangle from the screen and extract text using native OS OCR.
+/// Freeze the current overlay monitor pixels into RAM for Spotlight, Annotation, OCR, and Pin.
 #[tauri::command]
+async fn begin_ocr_snapshot(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ocr::OcrSnapshotMeta, String> {
+    let origin = window
+        .inner_position()
+        .or_else(|_| window.outer_position())
+        .map_err(|err| format!("Failed to read window position: {err}"))?;
+    let size = window
+        .inner_size()
+        .or_else(|_| window.outer_size())
+        .map_err(|err| format!("Failed to read window size: {err}"))?;
+    let scale = window
+        .scale_factor()
+        .map_err(|err| format!("Failed to read window scale factor: {err}"))?;
+    let safe_scale = if scale > 0.0 { scale } else { 1.0 };
+
+    let phys_x = origin.x;
+    let phys_y = origin.y;
+    let phys_w = (size.width as i32).max(4);
+    let phys_h = (size.height as i32).max(4);
+    let snapshot_cache = Arc::clone(&state.ocr_snapshot);
+
+    let captured = tauri::async_runtime::spawn_blocking(move || {
+        ocr::capture_screen_region_bgra(phys_x, phys_y, phys_w, phys_h)
+    })
+    .await
+    .map_err(|err| format!("Snapshot capture task failed: {err}"))??;
+
+    let width = captured.width;
+    let height = captured.height;
+    let snapshot_id = snapshot_cache.store(captured);
+    logger::append_log(
+        &app,
+        "INFO",
+        &format!("OCR snapshot captured in RAM ({width}x{height}, id={snapshot_id})"),
+    );
+
+    Ok(ocr::OcrSnapshotMeta {
+        snapshot_id,
+        width,
+        height,
+        origin_x: phys_x,
+        origin_y: phys_y,
+        scale_factor: safe_scale,
+        logical_width: (width as f64) / safe_scale,
+        logical_height: (height as f64) / safe_scale,
+    })
+}
+
+/// Stream the frozen RAM snapshot as binary 24-bit BMP (zero temp disk files, zero base64 bloat).
+#[tauri::command]
+fn get_ocr_snapshot_bytes(
+    state: State<'_, AppState>,
+    snapshot_id: Option<String>,
+) -> Result<tauri::ipc::Response, String> {
+    let bmp = state
+        .ocr_snapshot
+        .encode_snapshot_bmp(snapshot_id.as_deref())?;
+    Ok(tauri::ipc::Response::new(bmp))
+}
+
+/// Free the in-memory freeze-frame snapshot once snipping closes.
+#[tauri::command]
+fn clear_ocr_snapshot(state: State<'_, AppState>) -> Result<(), String> {
+    state.ocr_snapshot.clear();
+    Ok(())
+}
+
+/// Immediately cancel an active (or queued) OCR run by `runId` and kill its worker process.
+#[tauri::command]
+fn cancel_ocr_run(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<bool, String> {
+    let was_active = state.ocr_registry.cancel_run(&run_id);
+    logger::append_log(
+        &app,
+        "INFO",
+        &format!("OCR cancel requested (runId={run_id}, wasActive={was_active})"),
+    );
+    Ok(was_active)
+}
+
+/// Write raw RGBA8 pixels directly to the OS clipboard using the existing clipboard-manager plugin.
+#[tauri::command]
+fn copy_image_bytes(
+    app: AppHandle,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> Result<(), String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "Kích thước ảnh copy vượt quá giới hạn.".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "Dữ liệu ảnh RGBA không khớp kích thước ({} != {}).",
+            rgba.len(),
+            expected
+        ));
+    }
+    let image = tauri::image::Image::new_owned(rgba, width, height);
+    app.clipboard()
+        .write_image(&image)
+        .map_err(|err| format!("Không thể copy ảnh vào clipboard: {err}"))?;
+    logger::append_log(
+        &app,
+        "INFO",
+        &format!("Copied image ({width}x{height}) to clipboard"),
+    );
+    Ok(())
+}
+
+/// Create a standalone always-on-top Pin window (or return `nativeWindow: false` fallback).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn create_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    image_data_url: Option<String>,
+    text: String,
+    width: f64,
+    height: f64,
+    x: f64,
+    y: f64,
+    always_on_top: bool,
+    initial_view: String,
+) -> Result<pin::PinItem, String> {
+    let item = pin::PinItem {
+        id: String::new(),
+        image_data_url,
+        text,
+        width,
+        height,
+        x,
+        y,
+        always_on_top,
+        initial_view,
+        native_window: false,
+        created_at: 0,
+    };
+    let created = pin::create_pin_window(&app, Arc::clone(&state.pin_store), item)?;
+    logger::append_log(
+        &app,
+        "INFO",
+        &format!(
+            "Created pin (id={}, native={})",
+            created.id, created.native_window
+        ),
+    );
+    Ok(created)
+}
+
+#[tauri::command]
+fn get_pin_item(state: State<'_, AppState>, id: String) -> Result<Option<pin::PinItem>, String> {
+    Ok(state.pin_store.get(&id))
+}
+
+#[tauri::command]
+fn update_pin_always_on_top(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    always_on_top: bool,
+) -> Result<(), String> {
+    pin::set_pin_always_on_top(&app, &state.pin_store, &id, always_on_top)
+}
+
+#[tauri::command]
+fn close_pin(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    pin::close_pin_window(&app, &state.pin_store, &id)
+}
+
+/// Relay codes extracted in a standalone Pin window back to the `main` overlay's List 1.
+#[tauri::command]
+fn pin_append_codes_to_list1(app: AppHandle, codes: Vec<String>) -> Result<(), String> {
+    if codes.is_empty() {
+        return Ok(());
+    }
+    app.emit_to("main", "pin-append-codes", codes)
+        .map_err(|err| format!("Không thể gửi mã từ Pin về List 1: {err}"))
+}
+
+/// Capture a logical viewport rectangle (from frozen RAM snapshot when available, or live screen)
+/// and run cancellable strip-based OCR emitting `ocr-progress` events.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn capture_screen_text(
     app: AppHandle,
     window: WebviewWindow,
+    state: State<'_, AppState>,
     x: f64,
     y: f64,
     width: f64,
     height: f64,
     language: Option<String>,
+    run_id: Option<String>,
+    use_snapshot: Option<bool>,
 ) -> Result<ocr::OcrCaptureResult, String> {
     let origin = window
         .inner_position()
@@ -714,18 +915,77 @@ async fn capture_screen_text(
     let phys_w = (width * safe_scale).round().max(1.0) as i32;
     let phys_h = (height * safe_scale).round().max(1.0) as i32;
     let lang_for_task = language.clone();
+    let effective_run_id = run_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("ocr_{ts}")
+        });
+    let prefer_snapshot = use_snapshot.unwrap_or(true);
+    let cache_dir = app.path().app_data_dir().ok().map(|d| d.join("cache"));
+    let registry = Arc::clone(&state.ocr_registry);
+    let snapshot_cache = Arc::clone(&state.ocr_snapshot);
+    let app_for_task = app.clone();
+    let run_id_for_task = effective_run_id.clone();
 
     logger::append_log(
         &app,
         "INFO",
         &format!(
-            "OCR capture requested at ({phys_x}, {phys_y}, {phys_w}x{phys_h}, lang={})",
+            "OCR requested (runId={effective_run_id}, rect={phys_x},{phys_y},{phys_w}x{phys_h}, lang={}, snapshot={prefer_snapshot})",
             language.as_deref().unwrap_or("auto")
         ),
     );
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        ocr::capture_region_text(phys_x, phys_y, phys_w, phys_h, lang_for_task.as_deref())
+        let _ = app_for_task.emit(
+            "ocr-progress",
+            ocr::OcrProgressEvent {
+                run_id: run_id_for_task.clone(),
+                phase: ocr::OcrProgressPhase::Capturing,
+                current_strip: 0,
+                total_strips: 0,
+                percent: 8,
+                message: "Đang cắt vùng ảnh trên RAM...".to_string(),
+                partial_lines: Vec::new(),
+                language: None,
+            },
+        );
+
+        let crop = if prefer_snapshot {
+            match snapshot_cache.crop(phys_x, phys_y, phys_w as u32, phys_h as u32) {
+                Some(Ok(img)) => img,
+                Some(Err(_)) | None => {
+                    ocr::capture_screen_region_bgra(phys_x, phys_y, phys_w, phys_h)?
+                }
+            }
+        } else {
+            ocr::capture_screen_region_bgra(phys_x, phys_y, phys_w, phys_h)?
+        };
+
+        let transform = ocr::ViewportTransform {
+            origin_x: origin.x,
+            origin_y: origin.y,
+            scale_factor: safe_scale,
+            region_phys_x: crop.origin_x,
+            region_phys_y: crop.origin_y,
+        };
+
+        ocr::run_ocr_with_progress(
+            crop,
+            transform,
+            lang_for_task.as_deref(),
+            run_id_for_task,
+            cache_dir.as_ref(),
+            registry,
+            |progress| {
+                let _ = app_for_task.emit("ocr-progress", progress);
+            },
+        )
     })
     .await
     .map_err(|err| format!("OCR task failed: {err}"))?;
@@ -735,13 +995,26 @@ async fn capture_screen_text(
             &app,
             "INFO",
             &format!(
-                "OCR capture succeeded ({} chars, {} lines, lang={})",
+                "OCR succeeded (runId={effective_run_id}, chars={}, lines={}, words={}, strips={}, lang={}, status={:?}, {}ms)",
                 res.text.chars().count(),
                 res.lines.len(),
-                res.language
+                res.words.len(),
+                res.strip_count,
+                res.language,
+                res.engine_status,
+                res.elapsed_ms
             ),
         ),
-        Err(err) => logger::append_log(&app, "ERROR", &format!("OCR capture failed: {err}")),
+        Err(err) if err == "CANCELLED" => logger::append_log(
+            &app,
+            "INFO",
+            &format!("OCR cancelled (runId={effective_run_id})"),
+        ),
+        Err(err) => logger::append_log(
+            &app,
+            "ERROR",
+            &format!("OCR failed (runId={effective_run_id}): {err}"),
+        ),
     }
 
     result
@@ -840,6 +1113,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_click_through,
             begin_text_snip,
+            begin_ocr_snapshot,
+            get_ocr_snapshot_bytes,
+            clear_ocr_snapshot,
+            cancel_ocr_run,
+            copy_image_bytes,
+            create_pin,
+            get_pin_item,
+            update_pin_always_on_top,
+            close_pin,
+            pin_append_codes_to_list1,
             get_cursor_viewport_pos,
             get_log_file_path,
             get_elevation_status,

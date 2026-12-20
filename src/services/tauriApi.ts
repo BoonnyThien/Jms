@@ -16,7 +16,11 @@ import type {
   MacroHistoryItem,
   MacroStepPayload,
   OcrCaptureResult,
+  OcrProgressEvent,
+  OcrSnapshotData,
+  OcrSnapshotMeta,
   PasteMode,
+  PinItem,
   PlaybackDoneEvent,
   PlaybackErrorEvent,
   PlaybackInfo,
@@ -26,6 +30,18 @@ import type {
   ToolbarButtonId,
   ViewportPoint,
 } from '../types/macro';
+import {
+  cancelMockOcrRun,
+  captureMockOcrSnapshot,
+  closeMockPin,
+  createMockPin,
+  emitMockPinAppendCodes,
+  getMockPin,
+  runMockOcr,
+  subscribeMockOcrProgress,
+  subscribeMockPinAppendCodes,
+  updateMockPinAlwaysOnTop,
+} from './ocrMock';
 import { isNoneKeyCombo } from '../utils/hotkeys';
 
 export const DEFAULT_TOOLBAR_ORDER: ToolbarButtonId[] = [
@@ -776,23 +792,113 @@ export async function copyTextToClipboard(text: string): Promise<void> {
   await writeClipboardText(text);
 }
 
+export async function beginOcrSnapshot(): Promise<OcrSnapshotData> {
+  if (!isTauri()) {
+    return captureMockOcrSnapshot();
+  }
+  const meta = await invoke<OcrSnapshotMeta>('begin_ocr_snapshot');
+  const raw = await invoke<ArrayBuffer | Uint8Array>('get_ocr_snapshot_bytes', {
+    snapshotId: meta.snapshotId,
+  });
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const safeCopy = new Uint8Array(bytes.byteLength);
+  safeCopy.set(bytes);
+  const blob = new Blob([safeCopy], {
+    type: 'image/bmp',
+  });
+  const imageUrl = URL.createObjectURL(blob);
+  return {
+    meta,
+    imageUrl,
+    revoke: () => {
+      URL.revokeObjectURL(imageUrl);
+    },
+  };
+}
+
+export async function clearOcrSnapshot(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invoke('clear_ocr_snapshot');
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+export async function cancelOcrRun(runId: string): Promise<boolean> {
+  if (!runId) return false;
+  if (!isTauri()) {
+    return cancelMockOcrRun(runId);
+  }
+  try {
+    return await invoke<boolean>('cancel_ocr_run', { runId });
+  } catch {
+    return false;
+  }
+}
+
+export async function subscribeOcrProgress(
+  handler: (event: OcrProgressEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) {
+    return subscribeMockOcrProgress(handler);
+  }
+  return listen<OcrProgressEvent>('ocr-progress', (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function copyImageBytes(
+  width: number,
+  height: number,
+  rgba: Uint8Array,
+): Promise<void> {
+  if (!isTauri()) {
+    try {
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const imgData = ctx.createImageData(width, height);
+          imgData.data.set(rgba);
+          ctx.putImageData(imgData, 0, 0);
+          const blob = await new Promise<Blob | null>((resolve) =>
+            canvas.toBlob((b) => resolve(b), 'image/png'),
+          );
+          if (blob) {
+            await navigator.clipboard.write([
+              new ClipboardItem({ 'image/png': blob }),
+            ]);
+          }
+        }
+      }
+    } catch {
+      // Ignore in headless browser without clipboard-write permission
+    }
+    return;
+  }
+  await invoke('copy_image_bytes', {
+    width,
+    height,
+    rgba: Array.from(rgba),
+  });
+}
+
 export async function captureScreenText(
   x: number,
   y: number,
   width: number,
   height: number,
   language?: string,
+  runId?: string,
+  useSnapshot?: boolean,
 ): Promise<OcrCaptureResult> {
+  const effectiveRunId =
+    runId || `ocr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   if (!isTauri()) {
-    return {
-      text: `Demo OCR (${Math.round(width)}×${Math.round(height)})\n123456789012`,
-      lines: [
-        `Demo OCR (${Math.round(width)}×${Math.round(height)})`,
-        '123456789012',
-      ],
-      language: language || 'web-preview',
-      availableLanguages: ['en-US', 'vi-VN', 'zh-Hans-CN'],
-    };
+    return runMockOcr(x, y, width, height, language, effectiveRunId);
   }
   try {
     return await invoke<OcrCaptureResult>('capture_screen_text', {
@@ -801,6 +907,8 @@ export async function captureScreenText(
       width,
       height,
       language: language ?? null,
+      runId: effectiveRunId,
+      useSnapshot: useSnapshot ?? true,
     });
   } catch (err) {
     const raw = String(err);
@@ -811,6 +919,72 @@ export async function captureScreenText(
     }
     throw err;
   }
+}
+
+export async function createPinItem(
+  payload: Omit<PinItem, 'id' | 'createdAt' | 'nativeWindow'>,
+): Promise<PinItem> {
+  if (!isTauri()) {
+    return createMockPin(payload);
+  }
+  return invoke<PinItem>('create_pin', {
+    imageDataUrl: payload.imageDataUrl,
+    text: payload.text,
+    width: payload.width,
+    height: payload.height,
+    x: payload.x,
+    y: payload.y,
+    alwaysOnTop: payload.alwaysOnTop,
+    initialView: payload.initialView,
+  });
+}
+
+export async function getPinItem(id: string): Promise<PinItem | null> {
+  if (!isTauri()) {
+    return getMockPin(id);
+  }
+  return invoke<PinItem | null>('get_pin_item', { id });
+}
+
+export async function updatePinAlwaysOnTop(
+  id: string,
+  alwaysOnTop: boolean,
+): Promise<void> {
+  if (!isTauri()) {
+    updateMockPinAlwaysOnTop(id, alwaysOnTop);
+    return;
+  }
+  await invoke('update_pin_always_on_top', { id, alwaysOnTop });
+}
+
+export async function closePinItem(id: string): Promise<void> {
+  if (!isTauri()) {
+    closeMockPin(id);
+    return;
+  }
+  await invoke('close_pin', { id });
+}
+
+export async function pinAppendCodesToList1(codes: string[]): Promise<void> {
+  if (codes.length === 0) return;
+  if (!isTauri()) {
+    emitMockPinAppendCodes(codes);
+    return;
+  }
+  await invoke('pin_append_codes_to_list1', { codes });
+}
+
+export async function subscribePinAppendCodes(
+  handler: (codes: string[]) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) {
+    return subscribeMockPinAppendCodes(handler);
+  }
+  return listen<string[]>('pin-append-codes', (event) => {
+    if (Array.isArray(event.payload)) {
+      handler(event.payload);
+    }
+  });
 }
 
 export async function executeSequence(

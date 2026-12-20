@@ -1,7 +1,243 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(not(target_os = "windows"))]
+const DEFAULT_MAX_OCR_DIM: u32 = 3200;
+const STRIP_TARGET_SCALED_H: u32 = 1120;
+const STRIP_MAX_SCALED_H: u32 = 1480;
+const STRIP_PAD: u32 = 20;
+const MAX_CANCELLED_HISTORY: usize = 64;
+
+/// Raw BGRA8 top-down screenshot or crop stored strictly in RAM.
+#[derive(Debug, Clone)]
+pub struct CapturedImage {
+    pub width: u32,
+    pub height: u32,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub pixels: Vec<u8>, // BGRA8, length == width * height * 4
+}
+
+impl CapturedImage {
+    pub fn crop(&self, rel_x: i32, rel_y: i32, width: u32, height: u32) -> Result<Self, String> {
+        if self.width == 0 || self.height == 0 {
+            return Err("Ảnh chụp trong RAM trống.".to_string());
+        }
+        let x0 = rel_x.max(0) as u32;
+        let y0 = rel_y.max(0) as u32;
+        if x0 >= self.width || y0 >= self.height {
+            return Err("Vùng chọn nằm ngoài phạm vi màn hình đã chụp.".to_string());
+        }
+        let x1 = x0.saturating_add(width).min(self.width);
+        let y1 = y0.saturating_add(height).min(self.height);
+        let cw = x1.saturating_sub(x0);
+        let ch = y1.saturating_sub(y0);
+        if cw < 4 || ch < 4 {
+            return Err("Vùng chọn quá nhỏ để nhận diện chữ (tối thiểu 4×4 px).".to_string());
+        }
+
+        let total = (cw as usize)
+            .checked_mul(ch as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "Kích thước vùng cắt vượt quá giới hạn bộ nhớ.".to_string())?;
+        let mut out = Vec::with_capacity(total);
+        let src_stride = (self.width as usize) * 4;
+        let copy_len = (cw as usize) * 4;
+
+        for row in y0..y1 {
+            let start = (row as usize) * src_stride + (x0 as usize) * 4;
+            let end = start + copy_len;
+            if let Some(slice) = self.pixels.get(start..end) {
+                out.extend_from_slice(slice);
+            }
+        }
+
+        Ok(Self {
+            width: cw,
+            height: ch,
+            origin_x: self.origin_x.saturating_add(x0 as i32),
+            origin_y: self.origin_y.saturating_add(y0 as i32),
+            pixels: out,
+        })
+    }
+
+    pub fn crop_rows(&self, y0: u32, y1: u32) -> Result<Self, String> {
+        let clamped_y0 = y0.min(self.height);
+        let clamped_y1 = y1.min(self.height);
+        if clamped_y1 <= clamped_y0 {
+            return Err("Dải ảnh rỗng khi chia OCR.".to_string());
+        }
+        self.crop(0, clamped_y0 as i32, self.width, clamped_y1 - clamped_y0)
+    }
+
+    /// Encode BGRA8 buffer into a universally compatible bottom-up 24-bit BMP in RAM.
+    pub fn encode_bmp_24(&self) -> Result<Vec<u8>, String> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let row_bytes = w
+            .checked_mul(3)
+            .ok_or_else(|| "Chiều rộng ảnh vượt quá giới hạn.".to_string())?;
+        let pad_bytes = (4 - (row_bytes % 4)) % 4;
+        let stride = row_bytes
+            .checked_add(pad_bytes)
+            .ok_or_else(|| "Stride BMP vượt quá giới hạn.".to_string())?;
+        let pixel_data_len = stride
+            .checked_mul(h)
+            .ok_or_else(|| "Kích thước BMP vượt quá giới hạn.".to_string())?;
+        let file_size = 54usize
+            .checked_add(pixel_data_len)
+            .ok_or_else(|| "Tệp BMP vượt quá u32.".to_string())?;
+        let file_size_u32 =
+            u32::try_from(file_size).map_err(|_| "Ảnh quá lớn để mã hóa BMP.".to_string())?;
+        let pixel_len_u32 = u32::try_from(pixel_data_len)
+            .map_err(|_| "Dữ liệu ảnh quá lớn để mã hóa BMP.".to_string())?;
+
+        let mut buf = Vec::with_capacity(file_size);
+        // BITMAPFILEHEADER (14 bytes)
+        buf.extend_from_slice(b"BM");
+        buf.extend_from_slice(&file_size_u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&54u32.to_le_bytes());
+        // BITMAPINFOHEADER (40 bytes)
+        buf.extend_from_slice(&40u32.to_le_bytes());
+        buf.extend_from_slice(&(self.width as i32).to_le_bytes());
+        buf.extend_from_slice(&(self.height as i32).to_le_bytes()); // positive = bottom-up
+        buf.extend_from_slice(&1u16.to_le_bytes()); // planes
+        buf.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        buf.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        buf.extend_from_slice(&pixel_len_u32.to_le_bytes());
+        buf.extend_from_slice(&2835u32.to_le_bytes()); // ~72 dpi X
+        buf.extend_from_slice(&2835u32.to_le_bytes()); // ~72 dpi Y
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        let src_stride = w * 4;
+        let pad = [0u8; 3];
+        for y in (0..h).rev() {
+            let row_start = y * src_stride;
+            for x in 0..w {
+                let idx = row_start + x * 4;
+                if let Some(px) = self.pixels.get(idx..idx + 3) {
+                    buf.extend_from_slice(px); // B, G, R
+                } else {
+                    buf.extend_from_slice(&[0, 0, 0]);
+                }
+            }
+            if pad_bytes > 0 {
+                buf.extend_from_slice(&pad[..pad_bytes]);
+            }
+        }
+        Ok(buf)
+    }
+}
+
+/// Metadata returned when freezing a screen snapshot into RAM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrSnapshotMeta {
+    pub snapshot_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub scale_factor: f64,
+    pub logical_width: f64,
+    pub logical_height: f64,
+}
+
+/// In-memory freeze-frame snapshot holder cleared when snipping ends.
+#[derive(Default)]
+pub struct OcrSessionCache {
+    inner: Mutex<Option<(String, CapturedImage)>>,
+}
+
+impl OcrSessionCache {
+    pub fn store(&self, image: CapturedImage) -> String {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let id = format!("snap_{ts}");
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some((id.clone(), image));
+        }
+        id
+    }
+
+    pub fn crop(&self, origin_x: i32, origin_y: i32, width: u32, height: u32) -> Option<Result<CapturedImage, String>> {
+        let guard = self.inner.lock().ok()?;
+        let (_, img) = guard.as_ref()?;
+        let rel_x = origin_x.saturating_sub(img.origin_x);
+        let rel_y = origin_y.saturating_sub(img.origin_y);
+        Some(img.crop(rel_x, rel_y, width, height))
+    }
+
+    pub fn encode_snapshot_bmp(&self, snapshot_id: Option<&str>) -> Result<Vec<u8>, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Snapshot cache lock poisoned".to_string())?;
+        let Some((stored_id, img)) = guard.as_ref() else {
+            return Err("Không có ảnh chụp freeze-frame trong RAM.".to_string());
+        };
+        if let Some(expected) = snapshot_id {
+            if !expected.is_empty() && stored_id != expected {
+                return Err("Ảnh chụp freeze-frame đã được thay thế.".to_string());
+            }
+        }
+        img.encode_bmp_24()
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Word bounding box in logical viewport coordinates relative to the overlay window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrWordBox {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub line_index: usize,
+}
+
+/// Line bounding box + child words in logical viewport coordinates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrLineBox {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub words: Vec<OcrWordBox>,
+}
+
+/// Health status of OS OCR language packs (used to surface Windows 10 LTSC warnings).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrEngineStatus {
+    #[default]
+    Ok,
+    PartialPacks,
+    NoPacks,
+    Unavailable,
+}
 
 /// Structured text extraction output returned by screen region OCR.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OcrCaptureResult {
     pub text: String,
@@ -9,213 +245,1482 @@ pub struct OcrCaptureResult {
     pub language: String,
     #[serde(default)]
     pub available_languages: Vec<String>,
+    #[serde(default)]
+    pub line_boxes: Vec<OcrLineBox>,
+    #[serde(default)]
+    pub words: Vec<OcrWordBox>,
+    #[serde(default)]
+    pub engine_status: OcrEngineStatus,
+    #[serde(default)]
+    pub missing_recommended_packs: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub strip_count: usize,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub run_id: String,
 }
 
-fn parse_ocr_json(raw_stdout: &str) -> Result<OcrCaptureResult, String> {
-    let trimmed = raw_stdout.trim().trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() {
-        return Err("Không nhận được dữ liệu từ bộ nhận diện chữ (OCR).".to_string());
-    }
+/// Incremental OCR progress stage emitted over the `ocr-progress` event channel.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrProgressPhase {
+    Capturing,
+    Splitting,
+    Recognizing,
+    Merging,
+    Done,
+    Cancelled,
+    Error,
+}
 
-    if let Ok(parsed) = serde_json::from_str::<OcrCaptureResult>(trimmed) {
-        return Ok(parsed);
-    }
+/// Payload for Tauri event `ocr-progress`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrProgressEvent {
+    pub run_id: String,
+    pub phase: OcrProgressPhase,
+    pub current_strip: usize,
+    pub total_strips: usize,
+    pub percent: u8,
+    pub message: String,
+    #[serde(default)]
+    pub partial_lines: Vec<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
 
-    if let Some(last_line) = trimmed
-        .lines()
-        .rev()
-        .find(|line| line.trim_start().starts_with('{'))
-    {
-        if let Ok(parsed) = serde_json::from_str::<OcrCaptureResult>(last_line.trim()) {
-            return Ok(parsed);
+#[derive(Default)]
+struct OcrRegistryInner {
+    active_run_id: Option<String>,
+    cancelled_ids: VecDeque<String>,
+    active_child: Option<(String, Arc<Mutex<Option<Child>>>)>,
+}
+
+impl OcrRegistryInner {
+    fn mark_cancelled(&mut self, run_id: &str) {
+        if !self.cancelled_ids.iter().any(|id| id == run_id) {
+            if self.cancelled_ids.len() >= MAX_CANCELLED_HISTORY {
+                self.cancelled_ids.pop_front();
+            }
+            self.cancelled_ids.push_back(run_id.to_string());
         }
     }
 
-    Err(format!(
-        "Không thể phân tích kết quả OCR trả về: {}",
-        trimmed.chars().take(180).collect::<String>()
-    ))
+    fn is_cancelled(&self, run_id: &str) -> bool {
+        self.cancelled_ids.iter().any(|id| id == run_id)
+    }
+}
+
+/// Tracks active OCR run IDs, supports early cancellation, and kills child workers immediately.
+#[derive(Default)]
+pub struct OcrRunRegistry {
+    inner: Mutex<OcrRegistryInner>,
+}
+
+impl OcrRunRegistry {
+    /// Register a new run as active and immediately cancel/kill any previous in-flight run.
+    /// Returns `false` if this `run_id` was already cancelled before startup.
+    pub fn begin_run(&self, run_id: &str) -> bool {
+        let prev_child = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            if guard.is_cancelled(run_id) {
+                return false;
+            }
+            let mut to_kill = None;
+            if let Some(prev_id) = guard.active_run_id.take() {
+                if prev_id != run_id {
+                    guard.mark_cancelled(&prev_id);
+                    if let Some((cid, handle)) = guard.active_child.take() {
+                        if cid == prev_id {
+                            to_kill = Some(handle);
+                        }
+                    }
+                }
+            }
+            guard.active_run_id = Some(run_id.to_string());
+            to_kill
+        };
+
+        if let Some(child_handle) = prev_child {
+            kill_child_handle(&child_handle);
+        }
+        true
+    }
+
+    pub fn attach_child(&self, run_id: &str, child_handle: Arc<Mutex<Option<Child>>>) -> bool {
+        let should_kill_now = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            if guard.is_cancelled(run_id)
+                || guard.active_run_id.as_deref() != Some(run_id)
+            {
+                true
+            } else {
+                guard.active_child = Some((run_id.to_string(), Arc::clone(&child_handle)));
+                false
+            }
+        };
+
+        if should_kill_now {
+            kill_child_handle(&child_handle);
+            return false;
+        }
+        true
+    }
+
+    pub fn detach_child(&self, run_id: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some((cid, _)) = guard.active_child.as_ref() {
+                if cid == run_id {
+                    guard.active_child = None;
+                }
+            }
+        }
+    }
+
+    pub fn finish_run(&self, run_id: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some((cid, _)) = guard.active_child.as_ref() {
+                if cid == run_id {
+                    guard.active_child = None;
+                }
+            }
+            if guard.active_run_id.as_deref() == Some(run_id) {
+                guard.active_run_id = None;
+            }
+        }
+    }
+
+    pub fn is_cancelled(&self, run_id: &str) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| guard.is_cancelled(run_id))
+            .unwrap_or(true)
+    }
+
+    /// Cancel a specific run (works even before `begin_run` executes).
+    pub fn cancel_run(&self, run_id: &str) -> bool {
+        let (was_active, to_kill) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            guard.mark_cancelled(run_id);
+            let active = guard.active_run_id.as_deref() == Some(run_id);
+            let kill = if let Some((cid, _)) = guard.active_child.as_ref() {
+                if cid == run_id {
+                    guard.active_child.take().map(|(_, h)| h)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if active {
+                guard.active_run_id = None;
+            }
+            (active, kill)
+        };
+
+        if let Some(child_handle) = to_kill {
+            kill_child_handle(&child_handle);
+        }
+        was_active
+    }
+}
+
+fn kill_child_handle(handle: &Arc<Mutex<Option<Child>>>) {
+    if let Ok(mut guard) = handle.lock() {
+        if let Some(child) = guard.as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
+/// RAII guard cleaning up active run registration and child handle on exit.
+struct OcrRunGuard {
+    registry: Arc<OcrRunRegistry>,
+    run_id: String,
+    child_slot: Arc<Mutex<Option<Child>>>,
+}
+
+impl Drop for OcrRunGuard {
+    fn drop(&mut self) {
+        self.registry.finish_run(&self.run_id);
+        if let Ok(mut guard) = self.child_slot.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+/// Coordinate mapping transform from physical capture coordinates to logical viewport coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportTransform {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub scale_factor: f64,
+    pub region_phys_x: i32,
+    pub region_phys_y: i32,
+}
+
+impl ViewportTransform {
+    fn phys_to_logical(&self, px_in_region: f64, py_in_region: f64) -> (f64, f64) {
+        let safe_scale = if self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        let lx = ((self.region_phys_x as f64 + px_in_region) - self.origin_x as f64) / safe_scale;
+        let ly = ((self.region_phys_y as f64 + py_in_region) - self.origin_y as f64) / safe_scale;
+        (lx, ly)
+    }
+
+    fn size_to_logical(&self, pw: f64, ph: f64) -> (f64, f64) {
+        let safe_scale = if self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        (pw / safe_scale, ph / safe_scale)
+    }
+}
+
+/// Planned horizontal strip coordinates in source crop pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedStrip {
+    pub index: usize,
+    pub src_y_start: u32,
+    pub src_y_end: u32,
+    pub overlap_from_prev: u32,
+    pub scale: f32,
+    pub pad: u32,
+    pub used_fallback_cut: bool,
+}
+
+/// Raw OCR word returned by a single strip recognizer (in padded, scaled strip pixels).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWord {
+    text: String,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    #[serde(default)]
+    w: f64,
+    #[serde(default)]
+    h: f64,
+}
+
+/// Raw OCR line returned by a single strip recognizer (in padded, scaled strip pixels).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawLine {
+    text: String,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    #[serde(default)]
+    w: f64,
+    #[serde(default)]
+    h: f64,
+    #[serde(default)]
+    words: Vec<RawWord>,
+}
+
+/// Inspect installed OCR language tags and report Windows 10 LTSC recommendations.
+pub fn evaluate_language_packs(
+    available_languages: &[String],
+) -> (OcrEngineStatus, Vec<String>, Vec<String>) {
+    if available_languages.is_empty() {
+        return (
+            OcrEngineStatus::NoPacks,
+            vec!["vi-VN".to_string(), "zh-Hans-CN".to_string()],
+            vec![
+                "Chưa có gói ngôn ngữ OCR nào được cài trên máy. Trên Windows 10 LTSC/Enterprise, cài bằng PowerShell Admin: Add-WindowsCapability -Online -Name \"Language.OCR~~~en-US~0.0.1.0\" (hoặc nguồn ISO FoD qua DISM)."
+                    .to_string(),
+            ],
+        );
+    }
+
+    let has_vi = available_languages
+        .iter()
+        .any(|t| {
+            let lower = t.to_ascii_lowercase();
+            lower.starts_with("vi") || lower == "vie"
+        });
+    let has_zh_hans = available_languages
+        .iter()
+        .any(|t| {
+            let lower = t.to_ascii_lowercase();
+            lower.starts_with("zh-hans")
+                || lower.starts_with("zh-cn")
+                || lower == "chi_sim"
+                || lower == "zh"
+        });
+
+    let mut missing = Vec::new();
+    if !has_vi {
+        missing.push("vi-VN".to_string());
+    }
+    if !has_zh_hans {
+        missing.push("zh-Hans-CN".to_string());
+    }
+
+    if missing.is_empty() {
+        return (OcrEngineStatus::Ok, missing, Vec::new());
+    }
+
+    let warning = format!(
+        "Hệ thống đang thiếu gói OCR khuyến nghị: {}. Mã 12 số vẫn quét bình thường bằng gói hiện có; trên Windows 10 LTSC nếu cần đọc tiếng Việt có dấu / tiếng Trung, cài thêm Feature on Demand (Add-WindowsCapability -Online -Name \"Language.OCR~~~vi-VN~0.0.1.0\" / \"Language.OCR~~~zh-Hans~0.0.1.0\" hoặc qua ISO FoD).",
+        missing.join(", ")
+    );
+    (OcrEngineStatus::PartialPacks, missing, vec![warning])
+}
+
+/// Compute adaptive upscale factor for OCR strips while honoring `max_ocr_dim`.
+pub fn compute_adaptive_scale(width: u32, height: u32, pad: u32, max_ocr_dim: u32) -> f32 {
+    let base_scale: f32 = if height < 64 || width < 240 {
+        3.0
+    } else if width < 1100 && height < 750 {
+        2.0
+    } else {
+        1.0
+    };
+
+    let safe_max = max_ocr_dim.max(512).saturating_sub(pad.saturating_mul(2)) as f32;
+    let width_limit_scale = if width > 0 {
+        safe_max / width as f32
+    } else {
+        1.0
+    };
+    base_scale.min(width_limit_scale).max(0.5)
+}
+
+#[inline]
+fn pixel_luma(bgra: &[u8], idx: usize) -> u8 {
+    let b = bgra.get(idx).copied().unwrap_or(0) as u32;
+    let g = bgra.get(idx + 1).copied().unwrap_or(0) as u32;
+    let r = bgra.get(idx + 2).copied().unwrap_or(0) as u32;
+    ((77 * r + 150 * g + 29 * b) >> 8) as u8
+}
+
+/// Compute row-wise `(ink_ratio, edge_energy)` using adaptive per-row background estimation.
+/// Optionally ignores columns flagged as continuous vertical borders (`ignore_cols`).
+fn analyze_rows(
+    img: &CapturedImage,
+    ignore_cols: Option<&[bool]>,
+) -> (Vec<f32>, Vec<f32>, u32) {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w == 0 || h == 0 {
+        return (Vec::new(), Vec::new(), 16);
+    }
+
+    // Exclude outermost 2% horizontally to reduce noise from window borders/scrollbars.
+    let margin = (w / 50).min(12);
+    let x_start = margin.min(w.saturating_sub(1));
+    let x_end = w.saturating_sub(margin).max(x_start + 1);
+    let stride = w * 4;
+
+    let mut ink_ratios = Vec::with_capacity(h);
+    let mut edge_energies = Vec::with_capacity(h);
+    let mut samples: Vec<u8> = Vec::with_capacity(64);
+
+    for y in 0..h {
+        let row_off = y * stride;
+        samples.clear();
+        let sample_step = ((x_end - x_start) / 48).max(1);
+        let mut sx = x_start;
+        while sx < x_end {
+            if ignore_cols.and_then(|c| c.get(sx)).copied().unwrap_or(false) {
+                sx += sample_step;
+                continue;
+            }
+            samples.push(pixel_luma(&img.pixels, row_off + sx * 4));
+            sx += sample_step;
+        }
+        if samples.is_empty() {
+            ink_ratios.push(0.0);
+            edge_energies.push(0.0);
+            continue;
+        }
+        samples.sort_unstable();
+        let row_bg = samples[samples.len() / 2] as i32;
+        let min_l = samples[0] as i32;
+        let max_l = samples[samples.len() - 1] as i32;
+        let dyn_range = (max_l - min_l).max(0);
+        let delta = (dyn_range / 4).max(18);
+
+        let mut ink_count: u32 = 0;
+        let mut active_count: u32 = 0;
+        let mut edge_sum: u32 = 0;
+        let mut edge_pairs: u32 = 0;
+        let mut prev_luma: Option<i32> = None;
+
+        let px_step = ((x_end - x_start) / 640).max(1);
+        let mut x = x_start;
+        while x < x_end {
+            if ignore_cols.and_then(|c| c.get(x)).copied().unwrap_or(false) {
+                prev_luma = None;
+                x += px_step;
+                continue;
+            }
+            let l = pixel_luma(&img.pixels, row_off + x * 4) as i32;
+            if (l - row_bg).abs() > delta {
+                ink_count += 1;
+            }
+            if let Some(prev) = prev_luma {
+                edge_sum += (l - prev).unsigned_abs();
+                edge_pairs += 1;
+            }
+            prev_luma = Some(l);
+            active_count += 1;
+            x += px_step;
+        }
+
+        let ink = if active_count > 0 {
+            ink_count as f32 / active_count as f32
+        } else {
+            0.0
+        };
+        let edge = if edge_pairs > 0 {
+            edge_sum as f32 / edge_pairs as f32
+        } else {
+            0.0
+        };
+        ink_ratios.push(ink);
+        edge_energies.push(edge);
+    }
+
+    // Estimate median text-line height from contiguous inked bands.
+    let mut band_heights: Vec<u32> = Vec::new();
+    let mut run: u32 = 0;
+    for y in 0..h {
+        let is_blank = ink_ratios[y] <= 0.008 && edge_energies[y] <= 2.0;
+        if !is_blank {
+            run += 1;
+        } else if run > 0 {
+            if (6..=120).contains(&run) {
+                band_heights.push(run);
+            }
+            run = 0;
+        }
+    }
+    if (6..=120).contains(&run) {
+        band_heights.push(run);
+    }
+    let est_line_h = if band_heights.is_empty() {
+        16
+    } else {
+        band_heights.sort_unstable();
+        band_heights[band_heights.len() / 2]
+    };
+
+    (ink_ratios, edge_energies, est_line_h)
+}
+
+/// Detect columns that act like persistent vertical grid lines across >80% of a vertical span.
+fn detect_vertical_grid_columns(img: &CapturedImage, y_start: u32, y_end: u32) -> Vec<bool> {
+    let w = img.width as usize;
+    let mut ignore = vec![false; w];
+    let span = y_end.saturating_sub(y_start) as usize;
+    if w < 16 || span < 20 {
+        return ignore;
+    }
+
+    let stride = w * 4;
+    let step_y = (span / 48).max(1);
+    let mut total_rows = 0u32;
+    let mut col_hits = vec![0u32; w];
+
+    let mut y = y_start as usize;
+    while y < y_end as usize {
+        let row_off = y * stride;
+        let mut samples = [0u8; 32];
+        for (i, slot) in samples.iter_mut().enumerate() {
+            let sx = (i * w) / 32;
+            *slot = pixel_luma(&img.pixels, row_off + sx * 4);
+        }
+        samples.sort_unstable();
+        let bg = samples[16] as i32;
+
+        for (x, hit) in col_hits.iter_mut().enumerate() {
+            let l = pixel_luma(&img.pixels, row_off + x * 4) as i32;
+            if (l - bg).abs() > 24 {
+                *hit += 1;
+            }
+        }
+        total_rows += 1;
+        y += step_y;
+    }
+
+    if total_rows == 0 {
+        return ignore;
+    }
+    let threshold = ((total_rows as f32) * 0.80).ceil() as u32;
+    for x in 0..w {
+        if col_hits[x] >= threshold {
+            // Avoid masking thick solid shapes; mark narrow vertical strokes only.
+            let left_hit = x > 0 && col_hits[x - 1] >= threshold;
+            let right_hit = x + 1 < w && col_hits[x + 1] >= threshold;
+            let left2_hit = x > 1 && col_hits[x - 2] >= threshold;
+            let right2_hit = x + 2 < w && col_hits[x + 2] >= threshold;
+            let wide_block = left_hit && right_hit && (left2_hit || right2_hit);
+            if !wide_block {
+                ignore[x] = true;
+            }
+        }
+    }
+    ignore
+}
+
+/// Find the best blank gap center inside `[win_start, win_end]`.
+fn find_best_blank_gap(
+    ink_ratios: &[f32],
+    edge_energies: &[f32],
+    win_start: usize,
+    win_end: usize,
+    target_y: usize,
+    min_gap_h: usize,
+) -> Option<usize> {
+    let mut best: Option<(usize, usize, usize)> = None; // (gap_len, dist_to_target, center)
+    let mut gap_start: Option<usize> = None;
+
+    for y in win_start..=win_end {
+        let is_blank = ink_ratios.get(y).copied().unwrap_or(1.0) <= 0.008
+            && edge_energies.get(y).copied().unwrap_or(99.0) <= 2.0;
+        if is_blank {
+            if gap_start.is_none() {
+                gap_start = Some(y);
+            }
+        } else if let Some(gs) = gap_start.take() {
+            let gl = y - gs;
+            if gl >= min_gap_h {
+                let center = gs + gl / 2;
+                let dist = center.abs_diff(target_y);
+                let replace = match best {
+                    None => true,
+                    Some((bl, bd, _)) => gl > bl || (gl == bl && dist < bd),
+                };
+                if replace {
+                    best = Some((gl, dist, center));
+                }
+            }
+        }
+    }
+    if let Some(gs) = gap_start {
+        let gl = win_end.saturating_add(1).saturating_sub(gs);
+        if gl >= min_gap_h {
+            let center = gs + gl / 2;
+            let dist = center.abs_diff(target_y);
+            let replace = match best {
+                None => true,
+                Some((bl, bd, _)) => gl > bl || (gl == bl && dist < bd),
+            };
+            if replace {
+                best = Some((gl, dist, center));
+            }
+        }
+    }
+    best.map(|(_, _, center)| center)
+}
+
+/// Split a tall screenshot crop into OCR-safe horizontal strips at whitespace valleys
+/// so text lines and Vietnamese stacked diacritics are never sliced horizontally.
+pub fn compute_scale_and_strips(img: &CapturedImage, max_ocr_dim: u32) -> (f32, Vec<PlannedStrip>) {
+    let clamped_max = max_ocr_dim.clamp(512, 4096);
+    let scale = compute_adaptive_scale(img.width, img.height, STRIP_PAD, clamped_max);
+    let effective_budget = STRIP_TARGET_SCALED_H
+        .min(clamped_max.saturating_sub(STRIP_PAD * 2))
+        .max(240);
+    let effective_max_budget = STRIP_MAX_SCALED_H
+        .min(clamped_max.saturating_sub(STRIP_PAD * 2))
+        .max(effective_budget);
+
+    let target_src_h = ((effective_budget as f32) / scale).floor().max(64.0) as u32;
+    let max_src_h = ((effective_max_budget as f32) / scale)
+        .floor()
+        .max(target_src_h as f32) as u32;
+
+    if img.height <= max_src_h {
+        return (
+            scale,
+            vec![PlannedStrip {
+                index: 0,
+                src_y_start: 0,
+                src_y_end: img.height,
+                overlap_from_prev: 0,
+                scale,
+                pad: STRIP_PAD,
+                used_fallback_cut: false,
+            }],
+        );
+    }
+
+    let (ink_ratios, edge_energies, est_line_h) = analyze_rows(img, None);
+    let min_gap_h = ((est_line_h as f32) * 0.18).round().max(4.0) as usize;
+    let fallback_overlap = est_line_h.max(24).min(target_src_h / 4);
+
+    let mut strips = Vec::new();
+    let mut cur_y: u32 = 0;
+    let mut overlap_from_prev: u32 = 0;
+
+    while cur_y < img.height {
+        let remaining = img.height - cur_y;
+        if remaining <= max_src_h {
+            strips.push(PlannedStrip {
+                index: strips.len(),
+                src_y_start: cur_y,
+                src_y_end: img.height,
+                overlap_from_prev,
+                scale,
+                pad: STRIP_PAD,
+                used_fallback_cut: false,
+            });
+            break;
+        }
+
+        let win_start = (cur_y + ((target_src_h as f32) * 0.65).round() as u32)
+            .min(img.height.saturating_sub(1)) as usize;
+        let win_end = (cur_y + max_src_h).min(img.height.saturating_sub(1)) as usize;
+        let target_y = (cur_y + target_src_h).min(img.height.saturating_sub(1)) as usize;
+
+        // Pass 1: clean whitespace valley wide enough to preserve Vietnamese accents / CJK strokes.
+        let mut cut = find_best_blank_gap(
+            &ink_ratios,
+            &edge_energies,
+            win_start,
+            win_end,
+            target_y,
+            min_gap_h,
+        );
+        let mut used_fallback = false;
+
+        // Pass 2: ignore vertical table/grid border lines and retry whitespace detection.
+        if cut.is_none() {
+            let ignore_cols = detect_vertical_grid_columns(img, cur_y, win_end as u32);
+            if ignore_cols.iter().any(|&v| v) {
+                let (ink2, edge2, _) = analyze_rows(img, Some(&ignore_cols));
+                cut = find_best_blank_gap(
+                    &ink2,
+                    &edge2,
+                    win_start,
+                    win_end,
+                    target_y,
+                    min_gap_h.clamp(2, 3),
+                );
+            }
+        }
+
+        // Pass 3: dense photo/background fallback — lowest (ink_ratio, edge_energy) + overlap.
+        let cut_y = if let Some(found) = cut {
+            found as u32
+        } else {
+            used_fallback = true;
+            let dense_start = (cur_y + ((target_src_h as f32) * 0.75).round() as u32)
+                .min(win_end as u32) as usize;
+            let mut min_y = dense_start;
+            let mut min_ink = f32::INFINITY;
+            let mut min_edge = f32::INFINITY;
+            for y in dense_start..=win_end {
+                let ink = ink_ratios.get(y).copied().unwrap_or(1.0);
+                let edge = edge_energies.get(y).copied().unwrap_or(99.0);
+                if ink < min_ink || ((ink - min_ink).abs() < 1e-4 && edge < min_edge) {
+                    min_ink = ink;
+                    min_edge = edge;
+                    min_y = y;
+                }
+            }
+            min_y as u32
+        };
+
+        let safe_end = if used_fallback {
+            cut_y.saturating_add(fallback_overlap / 2).min(img.height)
+        } else {
+            cut_y.max(cur_y + 1).min(img.height)
+        };
+
+        strips.push(PlannedStrip {
+            index: strips.len(),
+            src_y_start: cur_y,
+            src_y_end: safe_end,
+            overlap_from_prev,
+            scale,
+            pad: STRIP_PAD,
+            used_fallback_cut: used_fallback,
+        });
+
+        if used_fallback {
+            let next_start = safe_end.saturating_sub(fallback_overlap).max(cur_y + 1);
+            overlap_from_prev = safe_end.saturating_sub(next_start);
+            cur_y = next_start;
+        } else {
+            overlap_from_prev = 0;
+            cur_y = safe_end;
+        }
+    }
+
+    (scale, strips)
+}
+
+/// Measure average luminance (0..255) and edge background color of a BGRA strip.
+pub fn sample_luminance_and_edge(img: &CapturedImage) -> (f32, [u8; 4]) {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w == 0 || h == 0 {
+        return (255.0, [255, 255, 255, 255]);
+    }
+    let step_y = (h / 32).max(1);
+    let step_x = (w / 32).max(1);
+    let stride = w * 4;
+    let mut sum = 0f64;
+    let mut count = 0u64;
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            sum += pixel_luma(&img.pixels, y * stride + x * 4) as f64;
+            count += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let avg = if count > 0 { (sum / count as f64) as f32 } else { 255.0 };
+
+    let corners = [
+        0usize,
+        (w - 1) * 4,
+        (h - 1) * stride,
+        (h - 1) * stride + (w - 1) * 4,
+    ];
+    let mut acc = [0u32; 3];
+    for idx in corners {
+        acc[0] += img.pixels.get(idx).copied().unwrap_or(255) as u32;
+        acc[1] += img.pixels.get(idx + 1).copied().unwrap_or(255) as u32;
+        acc[2] += img.pixels.get(idx + 2).copied().unwrap_or(255) as u32;
+    }
+    let edge = [
+        (acc[0] / 4) as u8,
+        (acc[1] / 4) as u8,
+        (acc[2] / 4) as u8,
+        255,
+    ];
+    (avg, edge)
+}
+
+/// Bilinear upscale + uniform edge padding strictly in RAM (BGRA8).
+pub fn scale_and_pad_bgra(src: &CapturedImage, scale: f32, pad: u32, bg: [u8; 4]) -> CapturedImage {
+    let dst_w = ((src.width as f32) * scale).round().max(1.0) as u32;
+    let dst_h = ((src.height as f32) * scale).round().max(1.0) as u32;
+    let out_w = dst_w.saturating_add(pad.saturating_mul(2));
+    let out_h = dst_h.saturating_add(pad.saturating_mul(2));
+    let total = (out_w as usize) * (out_h as usize) * 4;
+    let mut out = vec![0u8; total];
+
+    for chunk in out.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&bg);
+    }
+
+    let sw = src.width as f32;
+    let sh = src.height as f32;
+    let src_stride = (src.width as usize) * 4;
+    let out_stride = (out_w as usize) * 4;
+
+    for dy in 0..dst_h {
+        let sy = ((dy as f32 + 0.5) * (sh / dst_h as f32) - 0.5).clamp(0.0, (sh - 1.0).max(0.0));
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src.height.saturating_sub(1) as usize);
+        let fy = sy - y0 as f32;
+
+        let out_row = ((dy + pad) as usize) * out_stride;
+        for dx in 0..dst_w {
+            let sx =
+                ((dx as f32 + 0.5) * (sw / dst_w as f32) - 0.5).clamp(0.0, (sw - 1.0).max(0.0));
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src.width.saturating_sub(1) as usize);
+            let fx = sx - x0 as f32;
+
+            let i00 = y0 * src_stride + x0 * 4;
+            let i10 = y0 * src_stride + x1 * 4;
+            let i01 = y1 * src_stride + x0 * 4;
+            let i11 = y1 * src_stride + x1 * 4;
+            let di = out_row + ((dx + pad) as usize) * 4;
+
+            for c in 0..3 {
+                let p00 = src.pixels.get(i00 + c).copied().unwrap_or(0) as f32;
+                let p10 = src.pixels.get(i10 + c).copied().unwrap_or(0) as f32;
+                let p01 = src.pixels.get(i01 + c).copied().unwrap_or(0) as f32;
+                let p11 = src.pixels.get(i11 + c).copied().unwrap_or(0) as f32;
+                let top = p00 + (p10 - p00) * fx;
+                let bot = p01 + (p11 - p01) * fx;
+                let val = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+                if let Some(slot) = out.get_mut(di + c) {
+                    *slot = val;
+                }
+            }
+            if let Some(a) = out.get_mut(di + 3) {
+                *a = 255;
+            }
+        }
+    }
+
+    CapturedImage {
+        width: out_w,
+        height: out_h,
+        origin_x: src.origin_x,
+        origin_y: src.origin_y,
+        pixels: out,
+    }
+}
+
+/// Remove spurious spaces inserted between adjacent CJK ideographs by Windows.Media.Ocr.
+fn normalize_cjk_spacing(input: &str) -> String {
+    fn is_cjk(ch: char) -> bool {
+        matches!(ch as u32,
+            0x3000..=0x303F |
+            0x3400..=0x4DBF |
+            0x4E00..=0x9FFF |
+            0xF900..=0xFAFF |
+            0xFF00..=0xFFEF
+        )
+    }
+
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == ' ' && i > 0 && i + 1 < chars.len() && is_cjk(chars[i - 1]) && is_cjk(chars[i + 1])
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn normalized_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn text_similarity(a: &str, b: &str) -> f64 {
+    let na = normalize_cjk_spacing(a).trim().to_lowercase();
+    let nb = normalize_cjk_spacing(b).trim().to_lowercase();
+    if na == nb {
+        return 1.0;
+    }
+    if na.is_empty() || nb.is_empty() {
+        return 0.0;
+    }
+    let ta = normalized_tokens(&na);
+    let tb = normalized_tokens(&nb);
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let mut matched = 0usize;
+    let mut used = vec![false; tb.len()];
+    for tok in &ta {
+        if let Some(pos) = tb.iter().enumerate().position(|(i, t)| !used[i] && t == tok) {
+            used[pos] = true;
+            matched += 1;
+        }
+    }
+    let union = ta.len() + tb.len() - matched;
+    if union == 0 {
+        0.0
+    } else {
+        matched as f64 / union as f64
+    }
+}
+
+/// Convert raw per-strip lines/words into viewport-space boxes and deduplicate overlap zones.
+fn merge_strip_results(
+    strip_outputs: &[(PlannedStrip, Vec<RawLine>)],
+    transform: ViewportTransform,
+) -> (Vec<OcrLineBox>, Vec<OcrWordBox>) {
+    let mut merged: Vec<OcrLineBox> = Vec::new();
+
+    for (strip, raw_lines) in strip_outputs {
+        let scale = strip.scale as f64;
+        let pad = strip.pad as f64;
+
+        for raw in raw_lines {
+            let clean_text = normalize_cjk_spacing(raw.text.trim());
+            if clean_text.is_empty() {
+                continue;
+            }
+
+            let reg_x = (raw.x - pad) / scale;
+            let reg_y = strip.src_y_start as f64 + (raw.y - pad) / scale;
+            let reg_w = (raw.w / scale).max(1.0);
+            let reg_h = (raw.h / scale).max(1.0);
+
+            let (lx, ly) = transform.phys_to_logical(reg_x, reg_y);
+            let (lw, lh) = transform.size_to_logical(reg_w, reg_h);
+
+            let mut candidate_words: Vec<OcrWordBox> = raw
+                .words
+                .iter()
+                .filter_map(|rw| {
+                    let wt = rw.text.trim();
+                    if wt.is_empty() {
+                        return None;
+                    }
+                    let wx_r = (rw.x - pad) / scale;
+                    let wy_r = strip.src_y_start as f64 + (rw.y - pad) / scale;
+                    let ww_r = (rw.w / scale).max(1.0);
+                    let wh_r = (rw.h / scale).max(1.0);
+                    let (wlx, wly) = transform.phys_to_logical(wx_r, wy_r);
+                    let (wlw, wlh) = transform.size_to_logical(ww_r, wh_r);
+                    Some(OcrWordBox {
+                        text: wt.to_string(),
+                        x: wlx,
+                        y: wly,
+                        width: wlw,
+                        height: wlh,
+                        line_index: 0,
+                    })
+                })
+                .collect();
+
+            // Check overlap dedup only when the current strip overlaps the previous one.
+            let mut duplicate_idx: Option<usize> = None;
+            if strip.overlap_from_prev > 0 {
+                let y_center = ly + lh * 0.5;
+                for (idx, existing) in merged.iter().enumerate().rev().take(24) {
+                    let ex_center = existing.y + existing.height * 0.5;
+                    let tol = existing.height.max(lh).max(10.0) * 0.6;
+                    if (y_center - ex_center).abs() <= tol
+                        && text_similarity(&existing.text, &clean_text) >= 0.80
+                    {
+                        duplicate_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(dup_idx) = duplicate_idx {
+                let new_score = clean_text.chars().filter(|c| !c.is_whitespace()).count();
+                let old_score = merged[dup_idx]
+                    .text
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .count();
+                let replace = new_score > old_score
+                    || (new_score == old_score
+                        && candidate_words.len() > merged[dup_idx].words.len());
+                if replace {
+                    for w in &mut candidate_words {
+                        w.line_index = dup_idx;
+                    }
+                    merged[dup_idx] = OcrLineBox {
+                        text: clean_text,
+                        x: lx,
+                        y: ly,
+                        width: lw,
+                        height: lh,
+                        words: candidate_words,
+                    };
+                }
+                continue;
+            }
+
+            let line_index = merged.len();
+            for w in &mut candidate_words {
+                w.line_index = line_index;
+            }
+            merged.push(OcrLineBox {
+                text: clean_text,
+                x: lx,
+                y: ly,
+                width: lw,
+                height: lh,
+                words: candidate_words,
+            });
+        }
+    }
+
+    let mut all_words = Vec::new();
+    for line in &merged {
+        all_words.extend(line.words.iter().cloned());
+    }
+    (merged, all_words)
+}
+
+/// Parse binary PPM (`P6`) bytes emitted by `grim -t ppm -` / `import ... ppm:-`.
+pub fn parse_ppm_p6(bytes: &[u8]) -> Result<CapturedImage, String> {
+    let mut i = 0usize;
+    let mut tokens: Vec<&[u8]> = Vec::with_capacity(4);
+
+    while tokens.len() < 4 && i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'#' {
+            i += 1;
+        }
+        if i > start {
+            tokens.push(&bytes[start..i]);
+        }
+    }
+
+    if tokens.len() < 4 || tokens[0] != b"P6" {
+        return Err("Dữ liệu PPM P6 không hợp lệ từ công cụ chụp màn hình Linux.".to_string());
+    }
+    let width: u32 = std::str::from_utf8(tokens[1])
+        .map_err(|_| "Chiều rộng PPM không hợp lệ.".to_string())?
+        .parse()
+        .map_err(|_| "Chiều rộng PPM không phải số.".to_string())?;
+    let height: u32 = std::str::from_utf8(tokens[2])
+        .map_err(|_| "Chiều cao PPM không hợp lệ.".to_string())?
+        .parse()
+        .map_err(|_| "Chiều cao PPM không phải số.".to_string())?;
+    let maxval: u32 = std::str::from_utf8(tokens[3])
+        .map_err(|_| "Maxval PPM không hợp lệ.".to_string())?
+        .parse()
+        .map_err(|_| "Maxval PPM không phải số.".to_string())?;
+    if maxval != 255 {
+        return Err(format!("Chỉ hỗ trợ PPM 8-bit (maxval=255), nhận {maxval}."));
+    }
+
+    // Consume the single whitespace separator byte after maxval.
+    if i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+
+    let rgb_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "Kích thước ảnh PPM vượt giới hạn.".to_string())?;
+    let rgb = bytes
+        .get(i..i + rgb_len)
+        .ok_or_else(|| "Dữ liệu pixel PPM bị cắt cụt.".to_string())?;
+
+    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for px in rgb.chunks_exact(3) {
+        bgra.push(px[2]); // B
+        bgra.push(px[1]); // G
+        bgra.push(px[0]); // R
+        bgra.push(255); // A
+    }
+
+    Ok(CapturedImage {
+        width,
+        height,
+        origin_x: 0,
+        origin_y: 0,
+        pixels: bgra,
+    })
+}
+
+/// Encode a `CapturedImage` as binary PPM `P6` for piping to `tesseract stdin stdout`.
+#[allow(dead_code)]
+fn encode_ppm_p6(img: &CapturedImage) -> Vec<u8> {
+    let header = format!("P6\n{} {}\n255\n", img.width, img.height);
+    let mut out = Vec::with_capacity(header.len() + (img.width as usize) * (img.height as usize) * 3);
+    out.extend_from_slice(header.as_bytes());
+    for px in img.pixels.chunks_exact(4) {
+        out.push(px[2]); // R
+        out.push(px[1]); // G
+        out.push(px[0]); // B
+    }
+    out
+}
+
+/// Parse Tesseract TSV output into `RawLine` records with word bounding boxes.
+#[allow(dead_code)]
+fn parse_tesseract_tsv(tsv: &str) -> Vec<RawLine> {
+    use std::collections::BTreeMap;
+    struct LineAccum {
+        words: Vec<RawWord>,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    }
+    let mut grouped: BTreeMap<(i32, i32, i32), LineAccum> = BTreeMap::new();
+
+    for (idx, line) in tsv.lines().enumerate() {
+        if idx == 0 {
+            continue; // header
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let level: i32 = cols[0].parse().unwrap_or(0);
+        if level != 5 {
+            continue;
+        }
+        let text = cols[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let block: i32 = cols[2].parse().unwrap_or(0);
+        let par: i32 = cols[3].parse().unwrap_or(0);
+        let line_no: i32 = cols[4].parse().unwrap_or(0);
+        let x: f64 = cols[6].parse().unwrap_or(0.0);
+        let y: f64 = cols[7].parse().unwrap_or(0.0);
+        let w: f64 = cols[8].parse().unwrap_or(1.0);
+        let h: f64 = cols[9].parse().unwrap_or(1.0);
+
+        let entry = grouped
+            .entry((block, par, line_no))
+            .or_insert_with(|| LineAccum {
+                words: Vec::new(),
+                min_x: x,
+                min_y: y,
+                max_x: x + w,
+                max_y: y + h,
+            });
+        entry.min_x = entry.min_x.min(x);
+        entry.min_y = entry.min_y.min(y);
+        entry.max_x = entry.max_x.max(x + w);
+        entry.max_y = entry.max_y.max(y + h);
+        entry.words.push(RawWord {
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+        });
+    }
+
+    grouped
+        .into_values()
+        .map(|acc| {
+            let joined = acc
+                .words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            RawLine {
+                text: joined,
+                x: acc.min_x,
+                y: acc.min_y,
+                w: (acc.max_x - acc.min_x).max(1.0),
+                h: (acc.max_y - acc.min_y).max(1.0),
+                words: acc.words,
+            }
+        })
+        .collect()
+}
+
+/// NDJSON messages emitted by the Windows PowerShell WinRT worker on `stdout`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[allow(dead_code)]
+enum WorkerMessage {
+    Ready {
+        #[serde(default, rename = "availableLanguages")]
+        available_languages: Vec<String>,
+        #[serde(default = "default_max_dim", rename = "maxImageDimension")]
+        max_image_dimension: u32,
+    },
+    Strip {
+        #[serde(default, rename = "stripIndex")]
+        strip_index: usize,
+        #[serde(default)]
+        language: String,
+        #[serde(default)]
+        lines: Vec<RawLine>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[allow(dead_code)]
+fn default_max_dim() -> u32 {
+    4096
+}
+
+#[allow(dead_code)]
+fn parse_worker_line(line: &str) -> Result<WorkerMessage, String> {
+    let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err("Dòng NDJSON rỗng từ worker OCR.".to_string());
+    }
+    serde_json::from_str::<WorkerMessage>(trimmed)
+        .map_err(|err| format!("Lỗi phân tích phản hồi worker OCR: {err}"))
 }
 
 #[cfg(target_os = "windows")]
 mod win_impl {
-    use super::{parse_ocr_json, OcrCaptureResult};
+    use super::{
+        parse_worker_line, scale_and_pad_bgra, sample_luminance_and_edge, CapturedImage,
+        OcrRunRegistry, PlannedStrip, RawLine, WorkerMessage,
+    };
+    use core::ffi::c_void;
     use std::fs;
+    use std::io::{BufRead, BufReader, Write};
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Mutex};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const CAPTUREBLT: u32 = 0x4000_0000;
+    const BI_RGB: u32 = 0;
+    const DIB_RGB_COLORS: u32 = 0;
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
 
-    fn ensure_ocr_script_file() -> Result<PathBuf, String> {
-        let script_path = std::env::temp_dir().join("jms_screen_ocr_v2.ps1");
-        let mut expected = Vec::with_capacity(WINDOWS_OCR_SCRIPT.len() + 3);
-        // UTF-8 BOM so Windows PowerShell 5.1 always parses UTF-8 strings cleanly.
-        expected.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-        expected.extend_from_slice(WINDOWS_OCR_SCRIPT.as_bytes());
-
-        let needs_write = match fs::read(&script_path) {
-            Ok(existing) => existing != expected,
-            Err(_) => true,
-        };
-        if needs_write {
-            fs::write(&script_path, &expected)
-                .map_err(|err| format!("Không thể ghi script OCR tạm thời: {err}"))?;
-        }
-        Ok(script_path)
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
     }
 
-    const WINDOWS_OCR_SCRIPT: &str = r#"
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn SetProcessDPIAware() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+        fn BitBlt(
+            hdc_dest: *mut c_void,
+            x_dest: i32,
+            y_dest: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: *mut c_void,
+            x_src: i32,
+            y_src: i32,
+            rop: u32,
+        ) -> i32;
+        fn GetDIBits(
+            hdc: *mut c_void,
+            hbm: *mut c_void,
+            start: u32,
+            c_lines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BitmapInfo,
+            usage: u32,
+        ) -> i32;
+    }
+
+    struct ScreenDcGuard(*mut c_void);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    ReleaseDC(std::ptr::null_mut(), self.0);
+                }
+            }
+        }
+    }
+
+    struct MemDcGuard(*mut c_void);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct BitmapGuard {
+        hdc: *mut c_void,
+        old: *mut c_void,
+        hbm: *mut c_void,
+    }
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hdc.is_null() && !self.old.is_null() {
+                    SelectObject(self.hdc, self.old);
+                }
+                if !self.hbm.is_null() {
+                    DeleteObject(self.hbm);
+                }
+            }
+        }
+    }
+
+    /// Safely enable Per-Monitor DPI Awareness V2 on Win10 1703+, falling back to legacy DPI aware on older LTSC.
+    fn ensure_dpi_awareness() {
+        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        unsafe {
+            let hmod = GetModuleHandleW(user32.as_ptr());
+            if !hmod.is_null() {
+                let proc_ptr = GetProcAddress(hmod, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                if !proc_ptr.is_null() {
+                    type SetCtxFn = unsafe extern "system" fn(isize) -> i32;
+                    let func: SetCtxFn = std::mem::transmute(proc_ptr);
+                    // PER_MONITOR_AWARE_V2 == -4
+                    if func(-4) != 0 {
+                        return;
+                    }
+                }
+            }
+            let _ = SetProcessDPIAware();
+        }
+    }
+
+    /// Capture a physical screen rectangle directly into a top-down BGRA8 RAM buffer.
+    pub fn capture_region_bgra(x: i32, y: i32, width: i32, height: i32) -> Result<CapturedImage, String> {
+        if width < 4 || height < 4 {
+            return Err("Vùng chọn quá nhỏ để chụp (tối thiểu 4×4 px).".to_string());
+        }
+        ensure_dpi_awareness();
+
+        let screen_dc = ScreenDcGuard(unsafe { GetDC(std::ptr::null_mut()) });
+        if screen_dc.0.is_null() {
+            return Err("Không thể lấy ngữ cảnh đồ họa màn hình (GetDC).".to_string());
+        }
+        let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+        if mem_dc.0.is_null() {
+            return Err("Không thể tạo DC bộ nhớ (CreateCompatibleDC).".to_string());
+        }
+        let hbm = unsafe { CreateCompatibleBitmap(screen_dc.0, width, height) };
+        if hbm.is_null() {
+            return Err("Không thể tạo bitmap trên RAM (CreateCompatibleBitmap).".to_string());
+        }
+        let old = unsafe { SelectObject(mem_dc.0, hbm) };
+        let _bm_guard = BitmapGuard {
+            hdc: mem_dc.0,
+            old,
+            hbm,
+        };
+
+        let ok = unsafe {
+            BitBlt(
+                mem_dc.0,
+                0,
+                0,
+                width,
+                height,
+                screen_dc.0,
+                x,
+                y,
+                SRCCOPY | CAPTUREBLT,
+            )
+        };
+        if ok == 0 {
+            let fallback_ok = unsafe { BitBlt(mem_dc.0, 0, 0, width, height, screen_dc.0, x, y, SRCCOPY) };
+            if fallback_ok == 0 {
+                return Err("BitBlt thất bại khi chụp màn hình.".to_string());
+            }
+        }
+
+        let buf_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "Kích thước ảnh chụp vượt quá giới hạn RAM.".to_string())?;
+        let mut pixels = vec![0u8; buf_len];
+
+        let mut bi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: width,
+                bi_height: -height, // negative => top-down DIB
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+
+        let rows = unsafe {
+            GetDIBits(
+                mem_dc.0,
+                hbm,
+                0,
+                height as u32,
+                pixels.as_mut_ptr() as *mut c_void,
+                &mut bi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if rows == 0 {
+            return Err("GetDIBits thất bại khi sao chép pixel vào RAM.".to_string());
+        }
+
+        Ok(CapturedImage {
+            width: width as u32,
+            height: height as u32,
+            origin_x: x,
+            origin_y: y,
+            pixels,
+        })
+    }
+
+    pub fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
+        ensure_dpi_awareness();
+        unsafe {
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            (x, y, w.max(1), h.max(1))
+        }
+    }
+
+    const WINDOWS_OCR_WORKER_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
-using System;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
-
-public static class JmsScreenOcrPrep {
-    [DllImport("user32.dll")]
-    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetDC(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-
-    [DllImport("gdi32.dll")]
-    private static extern bool BitBlt(
-        IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest,
-        IntPtr hdcSrc, int xSrc, int ySrc, int rop);
-
-    private const int SRCCOPY_CAPTUREBLT = 0x00CC0020 | 0x40000000;
-
-    public static Bitmap CaptureScreen(int x, int y, int width, int height) {
-        var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        IntPtr screenDc = GetDC(IntPtr.Zero);
-        if (screenDc == IntPtr.Zero) {
-            using (var g = Graphics.FromImage(bmp)) {
-                g.CopyFromScreen(x, y, 0, 0, bmp.Size, CopyPixelOperation.SourceCopy);
-            }
-            return bmp;
-        }
-        try {
-            using (var g = Graphics.FromImage(bmp)) {
-                IntPtr destDc = g.GetHdc();
-                try {
-                    bool ok = BitBlt(destDc, 0, 0, width, height, screenDc, x, y, SRCCOPY_CAPTUREBLT);
-                    if (!ok) {
-                        g.ReleaseHdc(destDc);
-                        destDc = IntPtr.Zero;
-                        g.CopyFromScreen(x, y, 0, 0, bmp.Size, CopyPixelOperation.SourceCopy);
-                    }
-                } finally {
-                    if (destDc != IntPtr.Zero) {
-                        g.ReleaseHdc(destDc);
-                    }
-                }
-            }
-        } finally {
-            ReleaseDC(IntPtr.Zero, screenDc);
-        }
-        return bmp;
-    }
-
-    public static double AverageLuminance(Bitmap bmp) {
-        var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
-        var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        try {
-            int bytes = Math.Abs(data.Stride) * bmp.Height;
-            byte[] buf = new byte[bytes];
-            Marshal.Copy(data.Scan0, buf, 0, bytes);
-            double sum = 0;
-            int count = 0;
-            int stepY = Math.Max(1, bmp.Height / 40);
-            int stepX = Math.Max(1, bmp.Width / 40);
-            for (int y = 0; y < bmp.Height; y += stepY) {
-                int row = y * data.Stride;
-                for (int x = 0; x < bmp.Width; x += stepX) {
-                    int idx = row + x * 4;
-                    double lum = 0.114 * buf[idx] + 0.587 * buf[idx + 1] + 0.299 * buf[idx + 2];
-                    sum += lum;
-                    count++;
-                }
-            }
-            return count > 0 ? sum / count : 255.0;
-        } finally {
-            bmp.UnlockBits(data);
-        }
-    }
-
-    public static Color SampleEdgeColor(Bitmap bmp) {
-        var c1 = bmp.GetPixel(0, 0);
-        var c2 = bmp.GetPixel(Math.Max(0, bmp.Width - 1), 0);
-        var c3 = bmp.GetPixel(0, Math.Max(0, bmp.Height - 1));
-        var c4 = bmp.GetPixel(Math.Max(0, bmp.Width - 1), Math.Max(0, bmp.Height - 1));
-        return Color.FromArgb(
-            255,
-            (c1.R + c2.R + c3.R + c4.R) / 4,
-            (c1.G + c2.G + c3.G + c4.G) / 4,
-            (c1.B + c2.B + c3.B + c4.B) / 4
-        );
-    }
-
-    public static Bitmap ScaleAndPad(Bitmap src, double scale, int pad, Color bg) {
-        int dstW = Math.Min(2800, Math.Max(1, (int)Math.Round(src.Width * scale)));
-        int dstH = Math.Min(2200, Math.Max(1, (int)Math.Round(src.Height * scale)));
-        var dst = new Bitmap(dstW + pad * 2, dstH + pad * 2, PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(dst)) {
-            g.Clear(bg);
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.SmoothingMode = SmoothingMode.HighQuality;
-            g.DrawImage(src, pad, pad, dstW, dstH);
-        }
-        return dst;
-    }
-
-    public static Bitmap ToHighContrastGray(Bitmap src, bool invert) {
-        var dst = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppArgb);
-        var rect = new Rectangle(0, 0, src.Width, src.Height);
-        var srcData = src.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        var dstData = dst.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-        try {
-            int bytes = Math.Abs(srcData.Stride) * src.Height;
-            byte[] buf = new byte[bytes];
-            Marshal.Copy(srcData.Scan0, buf, 0, bytes);
-            byte minL = 255, maxL = 0;
-            for (int i = 0; i < bytes; i += 4) {
-                byte l = (byte)(0.114 * buf[i] + 0.587 * buf[i + 1] + 0.299 * buf[i + 2]);
-                if (l < minL) minL = l;
-                if (l > maxL) maxL = l;
-            }
-            double span = Math.Max(1.0, maxL - minL);
-            for (int i = 0; i < bytes; i += 4) {
-                double l = 0.114 * buf[i] + 0.587 * buf[i + 1] + 0.299 * buf[i + 2];
-                double norm = (l - minL) / span;
-                if (invert) norm = 1.0 - norm;
-                norm = Math.Min(1.0, Math.Max(0.0, (norm - 0.5) * 1.4 + 0.5));
-                byte v = (byte)Math.Round(norm * 255.0);
-                buf[i] = v; buf[i + 1] = v; buf[i + 2] = v; buf[i + 3] = 255;
-            }
-            Marshal.Copy(buf, 0, dstData.Scan0, bytes);
-        } finally {
-            src.UnlockBits(srcData);
-            dst.UnlockBits(dstData);
-        }
-        return dst;
-    }
-}
-"@
-try {
-    [JmsScreenOcrPrep]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
-} catch {}
-
-Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -232,23 +1737,32 @@ function Await-WinRt($WinRtTask, $ResultType) {
 }
 
 [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
-[Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
-[Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
-[Windows.Storage.Streams.DataWriter, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
-
-$x = [int]$env:JMS_OCR_X
-$y = [int]$env:JMS_OCR_Y
-$w = [Math]::Max(4, [int]$env:JMS_OCR_W)
-$h = [Math]::Max(4, [int]$env:JMS_OCR_H)
-$preferredLang = if ($env:JMS_OCR_LANG) { $env:JMS_OCR_LANG.Trim() } else { "auto" }
-
-$rawBmp = [JmsScreenOcrPrep]::CaptureScreen($x, $y, $w, $h)
+[Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapAlphaMode, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
+[Windows.Security.Cryptography.CryptographicBuffer, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
 
 $availableObjs = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages)
 $availableTags = @($availableObjs | ForEach-Object { [string]$_.LanguageTag })
+$maxDim = 4096
+try {
+    $maxDim = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+} catch {}
+
+function Emit-Json($obj) {
+    $json = $obj | ConvertTo-Json -Compress -Depth 6
+    [Console]::Out.WriteLine($json)
+    [Console]::Out.Flush()
+}
+
+Emit-Json ([PSCustomObject]@{
+    type = "ready"
+    availableLanguages = $availableTags
+    maxImageDimension = $maxDim
+})
+
 if ($availableObjs.Count -eq 0) {
-    $rawBmp.Dispose()
-    throw "Windows chưa cài gói ngôn ngữ OCR. Hãy cài ngôn ngữ trong Settings > Time & language > Language & region."
+    exit 0
 }
 
 function Create-EngineForTag($tag) {
@@ -264,152 +1778,257 @@ function Create-EngineForTag($tag) {
     return $null
 }
 
-function Run-OcrOnBitmap($bmp, $engine) {
-    $ms = New-Object System.IO.MemoryStream
-    try {
-        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-        $bytes = $ms.ToArray()
-    } finally {
-        $ms.Dispose()
+function To-HighContrastBgra([byte[]]$src, [int]$len, [bool]$invert) {
+    [byte[]]$dst = New-Object byte[] $len
+    [byte]$minL = 255
+    [byte]$maxL = 0
+    for ($i = 0; $i -lt $len; $i += 4) {
+        [byte]$l = [byte]((29 * $src[$i] + 150 * $src[$i + 1] + 77 * $src[$i + 2]) -shr 8)
+        if ($l -lt $minL) { $minL = $l }
+        if ($l -gt $maxL) { $maxL = $l }
     }
+    [double]$span = [Math]::Max(1.0, ($maxL - $minL))
+    for ($i = 0; $i -lt $len; $i += 4) {
+        [double]$l = (29 * $src[$i] + 150 * $src[$i + 1] + 77 * $src[$i + 2]) / 256.0
+        [double]$norm = ($l - $minL) / $span
+        if ($invert) { $norm = 1.0 - $norm }
+        $norm = [Math]::Min(1.0, [Math]::Max(0.0, ($norm - 0.5) * 1.45 + 0.5))
+        [byte]$v = [byte][Math]::Round($norm * 255.0)
+        $dst[$i] = $v
+        $dst[$i + 1] = $v
+        $dst[$i + 2] = $v
+        $dst[$i + 3] = 255
+    }
+    return ,$dst
+}
 
-    $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-    $writer = New-Object Windows.Storage.Streams.DataWriter($ras.GetOutputStreamAt(0))
-    $writer.WriteBytes($bytes)
-    Await-WinRt ($writer.StoreAsync()) ([UInt32]) | Out-Null
-    $ras.Seek(0)
-
-    $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $softBmp = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $ocrResult = Await-WinRt ($engine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
-
-    $lines = @()
+function Run-OcrBgra([byte[]]$bytes, [int]$w, [int]$h, $engine) {
+    $ibuf = [Windows.Security.Cryptography.CryptographicBuffer]::CreateFromByteArray($bytes)
+    $softBmp = [Windows.Graphics.Imaging.SoftwareBitmap]::CreateCopyFromBuffer(
+        $ibuf,
+        [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,
+        $w,
+        $h,
+        [Windows.Graphics.Imaging.BitmapAlphaMode]::Ignore
+    )
+    try {
+        $ocrResult = Await-WinRt ($engine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
+    } finally {
+        if ($softBmp) { $softBmp.Dispose() }
+    }
+    $linesOut = @()
+    $score = 0
     if ($ocrResult -and $ocrResult.Lines) {
         foreach ($line in $ocrResult.Lines) {
-            if ($line -and $null -ne $line.Text) {
-                $trimmedLine = ([string]$line.Text).Trim()
-                if ($trimmedLine.Length -gt 0) {
-                    $lines += $trimmedLine
+            if (-not $line -or $null -eq $line.Text) { continue }
+            $txt = ([string]$line.Text).Trim()
+            if ($txt.Length -eq 0) { continue }
+            $wordsOut = @()
+            $minX = [double]::PositiveInfinity
+            $minY = [double]::PositiveInfinity
+            $maxX = 0.0
+            $maxY = 0.0
+            foreach ($word in $line.Words) {
+                $wt = ([string]$word.Text).Trim()
+                if ($wt.Length -eq 0) { continue }
+                $r = $word.BoundingRect
+                $wx = [double]$r.X
+                $wy = [double]$r.Y
+                $ww = [double]$r.Width
+                $wh = [double]$r.Height
+                if ($wx -lt $minX) { $minX = $wx }
+                if ($wy -lt $minY) { $minY = $wy }
+                if (($wx + $ww) -gt $maxX) { $maxX = $wx + $ww }
+                if (($wy + $wh) -gt $maxY) { $maxY = $wy + $wh }
+                $wordsOut += [PSCustomObject]@{ text = $wt; x = $wx; y = $wy; w = $ww; h = $wh }
+            }
+            if ([double]::IsInfinity($minX)) {
+                $minX = 0.0; $minY = 0.0; $maxX = 1.0; $maxY = 1.0
+            }
+            $score += ($txt -replace '\s+', '').Length
+            $linesOut += [PSCustomObject]@{
+                text = $txt
+                x = $minX
+                y = $minY
+                w = [Math]::Max(1.0, $maxX - $minX)
+                h = [Math]::Max(1.0, $maxY - $minY)
+                words = @($wordsOut)
+            }
+        }
+    }
+    $langTag = if ($engine.RecognizerLanguage) { [string]$engine.RecognizerLanguage.LanguageTag } else { "unknown" }
+    return [PSCustomObject]@{
+        lines = $linesOut
+        score = $score
+        language = $langTag
+    }
+}
+
+$inStream = [Console]::OpenStandardInput()
+$reader = New-Object System.IO.BinaryReader($inStream)
+
+function Read-Exact([int]$count) {
+    [byte[]]$buf = New-Object byte[] $count
+    [int]$offset = 0
+    while ($offset -lt $count) {
+        $read = $inStream.Read($buf, $offset, $count - $offset)
+        if ($read -le 0) { throw "Unexpected EOF from parent process" }
+        $offset += $read
+    }
+    return ,$buf
+}
+
+try {
+    while ($true) {
+        $magicBytes = $null
+        try {
+            $magicBytes = Read-Exact 4
+        } catch {
+            break
+        }
+        $magic = [System.Text.Encoding]::ASCII.GetString($magicBytes)
+        if ($magic -eq "END0") {
+            break
+        }
+        if ($magic -ne "JMS1") {
+            Emit-Json ([PSCustomObject]@{ type = "error"; message = "Giao thức khung OCR không hợp lệ." })
+            break
+        }
+
+        [int]$stripIdx = [int]$reader.ReadUInt32()
+        [int]$w = [int]$reader.ReadUInt32()
+        [int]$h = [int]$reader.ReadUInt32()
+        [int]$isDark = [int]$reader.ReadByte()
+        [int]$langLen = [int]$reader.ReadUInt16()
+        $lang = "auto"
+        if ($langLen -gt 0) {
+            $langBytes = Read-Exact $langLen
+            $lang = [System.Text.Encoding]::UTF8.GetString($langBytes)
+        }
+        [int]$byteLen = [int]$reader.ReadUInt32()
+        $bgraBytes = Read-Exact $byteLen
+
+        $engines = @()
+        if ($lang -and $lang -ne "auto") {
+            $chosen = Create-EngineForTag $lang
+            if ($chosen) { $engines += $chosen }
+        }
+        if ($engines.Count -eq 0) {
+            $primary = Create-EngineForTag "auto"
+            if ($primary) { $engines += $primary }
+            $primaryTag = if ($primary -and $primary.RecognizerLanguage) { [string]$primary.RecognizerLanguage.LanguageTag } else { "" }
+            foreach ($lo in $availableObjs) {
+                $t = [string]$lo.LanguageTag
+                if ($t -ine $primaryTag -and ($t -like "vi*" -or $t -like "zh*")) {
+                    $alt = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lo)
+                    if ($alt) { $engines += $alt }
                 }
             }
         }
-    }
-    $joined = ($lines -join "`n").Trim()
-    $score = ($joined -replace '\s+', '').Length
-    return [PSCustomObject]@{
-        text = $joined
-        lines = $lines
-        score = $score
-        language = if ($engine.RecognizerLanguage) { [string]$engine.RecognizerLanguage.LanguageTag } else { "unknown" }
-    }
-}
 
-$avgLum = [JmsScreenOcrPrep]::AverageLuminance($rawBmp)
-$edgeColor = [JmsScreenOcrPrep]::SampleEdgeColor($rawBmp)
-
-# Adaptive upscaling so even tiny 9-12px UI labels, numbers, and subtitles recognize crisply.
-$scale = if ($h -lt 64 -or $w -lt 240) { 3.0 } elseif ($w -lt 1100 -and $h -lt 750) { 2.0 } else { 1.0 }
-$scaledBmp = [JmsScreenOcrPrep]::ScaleAndPad($rawBmp, $scale, 20, $edgeColor)
-$rawBmp.Dispose()
-
-$engines = @()
-if ($preferredLang -and $preferredLang -ne "auto") {
-    $chosen = Create-EngineForTag $preferredLang
-    if ($chosen) { $engines += $chosen }
-}
-if ($engines.Count -eq 0) {
-    $primary = Create-EngineForTag "auto"
-    if ($primary) { $engines += $primary }
-    # In auto mode, if Vietnamese or Chinese OCR packs are also installed alongside en-US, include them as candidates.
-    $primaryTag = if ($primary -and $primary.RecognizerLanguage) { [string]$primary.RecognizerLanguage.LanguageTag } else { "" }
-    foreach ($langObj in $availableObjs) {
-        $tag = [string]$langObj.LanguageTag
-        if ($tag -ine $primaryTag -and ($tag -like "vi*" -or $tag -like "zh*")) {
-            $alt = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langObj)
-            if ($alt) { $engines += $alt }
+        if ($engines.Count -eq 0) {
+            Emit-Json ([PSCustomObject]@{ type = "error"; message = "Không thể khởi tạo bộ OCR cho ngôn ngữ đã chọn." })
+            continue
         }
-    }
-}
 
-$best = [PSCustomObject]@{
-    text = ""
-    lines = @()
-    score = -1
-    language = if ($engines.Count -gt 0 -and $engines[0].RecognizerLanguage) { [string]$engines[0].RecognizerLanguage.LanguageTag } else { "unknown" }
-}
-
-$invBmp = $null
-$grayBmp = $null
-try {
-    $primaryEngine = $engines[0]
-    $isDark = $avgLum -lt 140.0
-
-    if ($isDark) {
-        # Dark mode / light text on dark background: try inverted high-contrast first, then natural
-        $invBmp = [JmsScreenOcrPrep]::ToHighContrastGray($scaledBmp, $true)
-        $cand1 = Run-OcrOnBitmap $invBmp $primaryEngine
-        if ($cand1.score -gt $best.score) { $best = $cand1 }
-
-        $cand2 = Run-OcrOnBitmap $scaledBmp $primaryEngine
-        if ($cand2.score -gt $best.score) { $best = $cand2 }
-    } else {
-        # Light mode / mixed images: try natural first, then contrast-enhanced grayscale, then inverted fallback
-        $cand1 = Run-OcrOnBitmap $scaledBmp $primaryEngine
-        if ($cand1.score -gt $best.score) { $best = $cand1 }
-
-        if ($best.score -lt 4) {
-            $grayBmp = [JmsScreenOcrPrep]::ToHighContrastGray($scaledBmp, $false)
-            $cand2 = Run-OcrOnBitmap $grayBmp $primaryEngine
-            if ($cand2.score -gt $best.score) { $best = $cand2 }
-        }
-        if ($best.score -eq 0) {
-            $invBmp = [JmsScreenOcrPrep]::ToHighContrastGray($scaledBmp, $true)
-            $cand3 = Run-OcrOnBitmap $invBmp $primaryEngine
-            if ($cand3.score -gt $best.score) { $best = $cand3 }
-        }
-    }
-
-    # Try secondary installed OCR languages (e.g. vi-VN / zh-Hans-CN) when auto mode has multiple packs
-    if ($engines.Count -gt 1) {
-        $bestBmp = if ($isDark -and $invBmp) { $invBmp } else { $scaledBmp }
-        for ($i = 1; $i -lt $engines.Count; $i++) {
-            $altCand = Run-OcrOnBitmap $bestBmp $engines[$i]
-            # Prefer Vietnamese/CJK candidate if it finds at least as many characters or detects non-ASCII diacritics/CJK
-            $hasUnicodeLetters = $altCand.text -match '[^\x00-\x7F]'
-            if ($altCand.score -gt $best.score -or ($hasUnicodeLetters -and $altCand.score -ge [Math]::Max(1, $best.score - 2))) {
-                $best = $altCand
+        $primaryEngine = $engines[0]
+        $best = $null
+        $bestBuf = $bgraBytes
+        if ($isDark -eq 1) {
+            $invBuf = To-HighContrastBgra $bgraBytes $byteLen $true
+            $c1 = Run-OcrBgra $invBuf $w $h $primaryEngine
+            $best = $c1
+            $bestBuf = $invBuf
+            if ($best.score -lt 4) {
+                $c2 = Run-OcrBgra $bgraBytes $w $h $primaryEngine
+                if ($c2.score -gt $best.score) {
+                    $best = $c2
+                    $bestBuf = $bgraBytes
+                }
+            }
+        } else {
+            $c1 = Run-OcrBgra $bgraBytes $w $h $primaryEngine
+            $best = $c1
+            if ($best.score -lt 4) {
+                $grayBuf = To-HighContrastBgra $bgraBytes $byteLen $false
+                $c2 = Run-OcrBgra $grayBuf $w $h $primaryEngine
+                if ($c2.score -gt $best.score) {
+                    $best = $c2
+                    $bestBuf = $grayBuf
+                }
+            }
+            if ($best.score -eq 0) {
+                $invBuf = To-HighContrastBgra $bgraBytes $byteLen $true
+                $c3 = Run-OcrBgra $invBuf $w $h $primaryEngine
+                if ($c3.score -gt $best.score) {
+                    $best = $c3
+                    $bestBuf = $invBuf
+                }
             }
         }
-    }
-} finally {
-    if ($scaledBmp) { $scaledBmp.Dispose() }
-    if ($invBmp) { $invBmp.Dispose() }
-    if ($grayBmp) { $grayBmp.Dispose() }
-}
 
-$payload = [PSCustomObject]@{
-    text = [string]$best.text
-    lines = @($best.lines)
-    language = [string]$best.language
-    availableLanguages = @($availableTags)
+        if ($engines.Count -gt 1) {
+            for ($i = 1; $i -lt $engines.Count; $i++) {
+                $altRes = Run-OcrBgra $bestBuf $w $h $engines[$i]
+                $joinedAlt = ($altRes.lines | ForEach-Object { $_.text }) -join "`n"
+                $hasUnicode = $joinedAlt -match '[^\x00-\x7F]'
+                if ($altRes.score -gt $best.score -or ($hasUnicode -and $altRes.score -ge [Math]::Max(1, $best.score - 2))) {
+                    $best = $altRes
+                }
+            }
+        }
+
+        Emit-Json ([PSCustomObject]@{
+            type = "strip"
+            stripIndex = $stripIdx
+            language = $best.language
+            lines = @($best.lines)
+        })
+    }
+} catch {
+    Emit-Json ([PSCustomObject]@{ type = "error"; message = [string]$_.Exception.Message })
+    exit 1
 }
-Write-Output ($payload | ConvertTo-Json -Compress -Depth 3)
 "#;
 
-    pub fn capture_region_text(
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        preferred_language: Option<&str>,
-    ) -> Result<OcrCaptureResult, String> {
-        let script_path = ensure_ocr_script_file()?;
-        let lang = preferred_language
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("auto");
+    fn ensure_worker_script_file(cache_dir: Option<&PathBuf>) -> Result<PathBuf, String> {
+        let dir = match cache_dir {
+            Some(d) => {
+                let _ = fs::create_dir_all(d);
+                d.clone()
+            }
+            None => std::env::temp_dir(),
+        };
+        let script_path = dir.join("jms_ocr_worker_v3.ps1");
+        let mut expected = Vec::with_capacity(WINDOWS_OCR_WORKER_SCRIPT.len() + 3);
+        expected.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        expected.extend_from_slice(WINDOWS_OCR_WORKER_SCRIPT.as_bytes());
+        let needs_write = match fs::read(&script_path) {
+            Ok(existing) => existing != expected,
+            Err(_) => true,
+        };
+        if needs_write {
+            fs::write(&script_path, &expected)
+                .map_err(|err| format!("Không thể ghi script worker OCR Windows: {err}"))?;
+        }
+        Ok(script_path)
+    }
 
-        let output = Command::new("powershell.exe")
+    pub fn spawn_and_run_worker<F>(
+        cache_dir: Option<&PathBuf>,
+        crop: &CapturedImage,
+        strips_fn: impl FnOnce(u32) -> (f32, Vec<PlannedStrip>),
+        preferred_language: &str,
+        run_id: &str,
+        registry: &Arc<OcrRunRegistry>,
+        child_slot: &Arc<Mutex<Option<Child>>>,
+        mut on_strip_done: F,
+    ) -> Result<(Vec<String>, Vec<(PlannedStrip, Vec<RawLine>)>, String), String>
+    where
+        F: FnMut(usize, usize, &[String], &str),
+    {
+        let script_path = ensure_worker_script_file(cache_dir)?;
+        let mut child = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -418,123 +2037,573 @@ Write-Output ($payload | ConvertTo-Json -Compress -Depth 3)
                 "-File",
             ])
             .arg(&script_path)
-            .env("JMS_OCR_X", x.to_string())
-            .env("JMS_OCR_Y", y.to_string())
-            .env("JMS_OCR_W", width.to_string())
-            .env("JMS_OCR_H", height.to_string())
-            .env("JMS_OCR_LANG", lang)
             .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
-            .map_err(|err| format!("Không thể khởi chạy bộ OCR Windows: {err}"))?;
+            .spawn()
+            .map_err(|err| format!("Không thể khởi chạy worker OCR Windows: {err}"))?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(format!(
-                "Nhận diện chữ (OCR) thất bại: {}",
-                if detail.is_empty() {
-                    format!("exit code {:?}", output.status.code())
-                } else {
-                    detail
-                }
-            ));
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Không thể mở stdin worker OCR.".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Không thể mở stdout worker OCR.".to_string())?;
+
+        if let Ok(mut slot) = child_slot.lock() {
+            *slot = Some(child);
+        }
+        if !registry.attach_child(run_id, Arc::clone(child_slot)) {
+            return Err("CANCELLED".to_string());
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_ocr_json(&stdout)
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = String::new();
+        reader
+            .read_line(&mut line_buf)
+            .map_err(|err| format!("Worker OCR không phản hồi khởi tạo: {err}"))?;
+        if registry.is_cancelled(run_id) {
+            return Err("CANCELLED".to_string());
+        }
+
+        let (available_langs, max_dim) = match parse_worker_line(&line_buf)? {
+            WorkerMessage::Ready {
+                available_languages,
+                max_image_dimension,
+            } => (available_languages, max_image_dimension),
+            WorkerMessage::Error { message } => return Err(message),
+            _ => return Err("Phản hồi khởi tạo worker OCR không đúng định dạng.".to_string()),
+        };
+
+        if available_langs.is_empty() {
+            return Ok((available_langs, Vec::new(), String::new()));
+        }
+
+        let (_scale, planned_strips) = strips_fn(max_dim);
+        let total_strips = planned_strips.len();
+        let mut results: Vec<(PlannedStrip, Vec<RawLine>)> = Vec::with_capacity(total_strips);
+        let mut chosen_lang = String::new();
+        let lang_bytes = preferred_language.as_bytes();
+        let lang_len = u16::try_from(lang_bytes.len()).unwrap_or(0);
+
+        for strip in planned_strips {
+            if registry.is_cancelled(run_id) {
+                return Err("CANCELLED".to_string());
+            }
+
+            let raw_strip = crop.crop_rows(strip.src_y_start, strip.src_y_end)?;
+            let (avg_lum, edge_bg) = sample_luminance_and_edge(&raw_strip);
+            let prep = scale_and_pad_bgra(&raw_strip, strip.scale, strip.pad, edge_bg);
+            let is_dark: u8 = if avg_lum < 140.0 { 1 } else { 0 };
+            let byte_len = u32::try_from(prep.pixels.len())
+                .map_err(|_| "Kích thước dải ảnh OCR vượt quá giới hạn.".to_string())?;
+
+            stdin
+                .write_all(b"JMS1")
+                .and_then(|_| stdin.write_all(&(strip.index as u32).to_le_bytes()))
+                .and_then(|_| stdin.write_all(&prep.width.to_le_bytes()))
+                .and_then(|_| stdin.write_all(&prep.height.to_le_bytes()))
+                .and_then(|_| stdin.write_all(&[is_dark]))
+                .and_then(|_| stdin.write_all(&lang_len.to_le_bytes()))
+                .and_then(|_| {
+                    if lang_len > 0 {
+                        stdin.write_all(&lang_bytes[..lang_len as usize])
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|_| stdin.write_all(&byte_len.to_le_bytes()))
+                .and_then(|_| stdin.write_all(&prep.pixels))
+                .and_then(|_| stdin.flush())
+                .map_err(|err| {
+                    if registry.is_cancelled(run_id) {
+                        "CANCELLED".to_string()
+                    } else {
+                        format!("Lỗi gửi dữ liệu ảnh tới worker OCR: {err}")
+                    }
+                })?;
+
+            line_buf.clear();
+            let read_res = reader.read_line(&mut line_buf);
+            if registry.is_cancelled(run_id) {
+                return Err("CANCELLED".to_string());
+            }
+            read_res.map_err(|err| format!("Lỗi đọc kết quả dải OCR: {err}"))?;
+            if line_buf.trim().is_empty() {
+                return Err("Worker OCR dừng đột ngột khi đang nhận diện.".to_string());
+            }
+
+            match parse_worker_line(&line_buf)? {
+                WorkerMessage::Strip {
+                    language, lines, ..
+                } => {
+                    if chosen_lang.is_empty() && !language.is_empty() {
+                        chosen_lang = language.clone();
+                    }
+                    let partial: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+                    let completed = strip.index + 1;
+                    on_strip_done(completed, total_strips, &partial, &language);
+                    results.push((strip, lines));
+                }
+                WorkerMessage::Error { message } => return Err(message),
+                _ => return Err("Phản hồi dải OCR không hợp lệ.".to_string()),
+            }
+        }
+
+        let _ = stdin.write_all(b"END0");
+        let _ = stdin.flush();
+        drop(stdin);
+        registry.detach_child(run_id);
+        if let Ok(mut slot) = child_slot.lock() {
+            if let Some(mut c) = slot.take() {
+                let _ = c.wait();
+            }
+        }
+
+        Ok((available_langs, results, chosen_lang))
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod non_win_impl {
-    use super::OcrCaptureResult;
-    use std::process::Command;
+    use super::{
+        encode_ppm_p6, parse_ppm_p6, parse_tesseract_tsv, sample_luminance_and_edge,
+        scale_and_pad_bgra, CapturedImage, OcrRunRegistry, PlannedStrip, RawLine,
+    };
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    pub fn capture_region_text(
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        preferred_language: Option<&str>,
-    ) -> Result<OcrCaptureResult, String> {
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    pub fn capture_region_bgra(x: i32, y: i32, width: i32, height: i32) -> Result<CapturedImage, String> {
+        if width < 4 || height < 4 {
+            return Err("Vùng chọn quá nhỏ để chụp (tối thiểu 4×4 px).".to_string());
+        }
+
+        let geometry_grim = format!("{x},{y} {width}x{height}");
+        if let Ok(out) = Command::new("grim").args(["-g", &geometry_grim, "-t", "ppm", "-"]).output() {
+            if out.status.success() {
+                let mut img = parse_ppm_p6(&out.stdout)?;
+                img.origin_x = x;
+                img.origin_y = y;
+                return Ok(img);
+            }
+        }
+
+        let geometry_magick = format!("{width}x{height}+{x}+{y}");
+        if let Ok(out) = Command::new("import")
+            .args(["-window", "root", "-crop", &geometry_magick, "ppm:-"])
+            .output()
+        {
+            if out.status.success() {
+                let mut img = parse_ppm_p6(&out.stdout)?;
+                img.origin_x = x;
+                img.origin_y = y;
+                return Ok(img);
+            }
+        }
+
+        // Last-resort fallback: scrot -> temp PPM deleted automatically by RAII guard.
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let temp_path = std::env::temp_dir().join(format!("jms_ocr_{ts}.png"));
-        let path_str = temp_path.to_string_lossy().into_owned();
-
-        let geometry_grim = format!("{x},{y} {width}x{height}");
-        let geometry_magick = format!("{width}x{height}+{x}+{y}");
+        let temp_path = std::env::temp_dir().join(format!("jms_ocr_fallback_{ts}.ppm"));
+        let _guard = TempFileGuard(temp_path.clone());
         let geometry_scrot = format!("{x},{y},{width},{height}");
-
-        let captured = Command::new("grim")
-            .args(["-g", &geometry_grim, &path_str])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-            || Command::new("import")
-                .args(["-window", "root", "-crop", &geometry_magick, &path_str])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-            || Command::new("scrot")
-                .args(["-a", &geometry_scrot, &path_str])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-
-        if !captured || !temp_path.exists() {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(
-                "Trên Linux cần cài `grim` (Wayland) hoặc `imagemagick`/`scrot` và `tesseract` để cắt text."
-                    .to_string(),
-            );
+        let path_str = temp_path.to_string_lossy().into_owned();
+        if let Ok(status) = Command::new("scrot").args(["-a", &geometry_scrot, &path_str]).status() {
+            if status.success() && temp_path.exists() {
+                let bytes = std::fs::read(&temp_path)
+                    .map_err(|err| format!("Không đọc được ảnh chụp tạm từ scrot: {err}"))?;
+                let mut img = parse_ppm_p6(&bytes)?;
+                img.origin_x = x;
+                img.origin_y = y;
+                return Ok(img);
+            }
         }
 
-        let mut cmd = Command::new("tesseract");
-        cmd.args([&path_str, "stdout", "--psm", "6"]);
-        if let Some(lang) = preferred_language
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        {
-            cmd.args(["-l", lang]);
+        Err(
+            "Trên Linux cần cài `grim` (Wayland) hoặc `imagemagick` (`import`)/`scrot` và `tesseract` để chụp/nhận diện chữ."
+                .to_string(),
+        )
+    }
+
+    pub fn list_tesseract_languages() -> Vec<String> {
+        let Ok(out) = Command::new("tesseract").arg("--list-langs").output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
         }
-
-        let output = cmd.output();
-        let _ = std::fs::remove_file(&temp_path);
-
-        let output = output.map_err(|err| {
-            format!("Không tìm thấy lệnh `tesseract` để nhận diện chữ trên Linux: {err}")
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(format!("Tesseract OCR thất bại: {stderr}"));
-        }
-
-        let raw_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let lines: Vec<String> = raw_text
-            .lines()
-            .map(|l| l.trim_end().to_string())
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .skip(1)
+            .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty())
-            .collect();
+            .collect()
+    }
 
-        Ok(OcrCaptureResult {
-            text: lines.join("\n"),
-            lines,
-            language: preferred_language.unwrap_or("tesseract").to_string(),
-            available_languages: vec!["tesseract".to_string()],
-        })
+    pub fn run_tesseract_strips<F>(
+        crop: &CapturedImage,
+        planned_strips: Vec<PlannedStrip>,
+        preferred_language: &str,
+        run_id: &str,
+        registry: &Arc<OcrRunRegistry>,
+        child_slot: &Arc<Mutex<Option<Child>>>,
+        mut on_strip_done: F,
+    ) -> Result<(Vec<String>, Vec<(PlannedStrip, Vec<RawLine>)>, String), String>
+    where
+        F: FnMut(usize, usize, &[String], &str),
+    {
+        let available_langs = list_tesseract_languages();
+        if available_langs.is_empty() {
+            return Err("Không tìm thấy lệnh `tesseract` hoặc gói ngôn ngữ OCR trên Linux.".to_string());
+        }
+
+        let mapped_lang = if preferred_language.is_empty()
+            || preferred_language.eq_ignore_ascii_case("auto")
+        {
+            if available_langs.iter().any(|l| l == "vie") && available_langs.iter().any(|l| l == "eng") {
+                "vie+eng".to_string()
+            } else if available_langs.iter().any(|l| l == "eng") {
+                "eng".to_string()
+            } else {
+                available_langs[0].clone()
+            }
+        } else {
+            let lower = preferred_language.to_ascii_lowercase();
+            if lower.starts_with("vi") && available_langs.iter().any(|l| l == "vie") {
+                "vie".to_string()
+            } else if lower.starts_with("zh") && available_langs.iter().any(|l| l == "chi_sim") {
+                "chi_sim".to_string()
+            } else if lower.starts_with("en") && available_langs.iter().any(|l| l == "eng") {
+                "eng".to_string()
+            } else {
+                preferred_language.to_string()
+            }
+        };
+
+        let total_strips = planned_strips.len();
+        let mut results = Vec::with_capacity(total_strips);
+
+        for strip in planned_strips {
+            if registry.is_cancelled(run_id) {
+                return Err("CANCELLED".to_string());
+            }
+
+            let raw_strip = crop.crop_rows(strip.src_y_start, strip.src_y_end)?;
+            let (_avg_lum, edge_bg) = sample_luminance_and_edge(&raw_strip);
+            let prep = scale_and_pad_bgra(&raw_strip, strip.scale, strip.pad, edge_bg);
+            let ppm_bytes = encode_ppm_p6(&prep);
+
+            let mut cmd = Command::new("tesseract");
+            cmd.args(["stdin", "stdout", "--psm", "6", "-l", &mapped_lang, "tsv"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| format!("Không thể khởi chạy `tesseract`: {err}"))?;
+
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "Không thể mở stdin tesseract.".to_string())?;
+            if let Ok(mut slot) = child_slot.lock() {
+                *slot = Some(child);
+            }
+            if !registry.attach_child(run_id, Arc::clone(child_slot)) {
+                return Err("CANCELLED".to_string());
+            }
+
+            let _ = stdin.write_all(&ppm_bytes);
+            let _ = stdin.flush();
+            drop(stdin);
+
+            let output = {
+                let maybe_child = child_slot.lock().ok().and_then(|mut s| s.take());
+                registry.detach_child(run_id);
+                let Some(c) = maybe_child else {
+                    return Err("CANCELLED".to_string());
+                };
+                c.wait_with_output()
+                    .map_err(|err| format!("Lỗi chờ tesseract hoàn tất: {err}"))?
+            };
+
+            if registry.is_cancelled(run_id) {
+                return Err("CANCELLED".to_string());
+            }
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(format!("Tesseract OCR thất bại: {stderr}"));
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let lines = parse_tesseract_tsv(&stdout);
+            let partial: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+            on_strip_done(strip.index + 1, total_strips, &partial, &mapped_lang);
+            results.push((strip, lines));
+        }
+
+        Ok((available_langs, results, mapped_lang))
     }
 }
 
-/// Capture the specified screen rectangle (in physical screen pixels) and run native OS OCR.
+/// Capture a physical screen rectangle strictly in RAM.
+pub fn capture_screen_region_bgra(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<CapturedImage, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::capture_region_bgra(x, y, width, height)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        non_win_impl::capture_region_bgra(x, y, width, height)
+    }
+}
+
+/// Return virtual desktop screen bounds `(x, y, width, height)` in physical pixels on Windows.
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+pub fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
+    win_impl::virtual_screen_bounds()
+}
+
+/// Execute cancellable, strip-aware OCR with incremental `ocr-progress` callbacks.
+#[allow(clippy::too_many_arguments)]
+pub fn run_ocr_with_progress<F>(
+    crop: CapturedImage,
+    transform: ViewportTransform,
+    preferred_language: Option<&str>,
+    run_id: String,
+    cache_dir: Option<&PathBuf>,
+    registry: Arc<OcrRunRegistry>,
+    mut emit_progress: F,
+) -> Result<OcrCaptureResult, String>
+where
+    F: FnMut(OcrProgressEvent),
+{
+    let started = Instant::now();
+    if crop.width < 4 || crop.height < 4 {
+        return Err("Vùng chọn quá nhỏ để nhận diện chữ (tối thiểu 4×4 px).".to_string());
+    }
+
+    if !registry.begin_run(&run_id) {
+        emit_progress(OcrProgressEvent {
+            run_id: run_id.clone(),
+            phase: OcrProgressPhase::Cancelled,
+            current_strip: 0,
+            total_strips: 0,
+            percent: 0,
+            message: "Đã hủy nhận diện chữ.".to_string(),
+            partial_lines: Vec::new(),
+            language: None,
+        });
+        return Err("CANCELLED".to_string());
+    }
+
+    let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let _guard = OcrRunGuard {
+        registry: Arc::clone(&registry),
+        run_id: run_id.clone(),
+        child_slot: Arc::clone(&child_slot),
+    };
+
+    emit_progress(OcrProgressEvent {
+        run_id: run_id.clone(),
+        phase: OcrProgressPhase::Splitting,
+        current_strip: 0,
+        total_strips: 0,
+        percent: 15,
+        message: "Đang phân tích khoảng trắng & chia dải OCR...".to_string(),
+        partial_lines: Vec::new(),
+        language: None,
+    });
+
+    let lang = preferred_language
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+
+    let run_result: Result<(Vec<String>, Vec<(PlannedStrip, Vec<RawLine>)>, String), String> = {
+        #[cfg(target_os = "windows")]
+        {
+            win_impl::spawn_and_run_worker(
+                cache_dir,
+                &crop,
+                |max_dim| compute_scale_and_strips(&crop, max_dim),
+                lang,
+                &run_id,
+                &registry,
+                &child_slot,
+                |done, total, partial, strip_lang| {
+                    let pct = if total > 0 {
+                        25 + ((done * 65) / total).min(65) as u8
+                    } else {
+                        90
+                    };
+                    emit_progress(OcrProgressEvent {
+                        run_id: run_id.clone(),
+                        phase: OcrProgressPhase::Recognizing,
+                        current_strip: done,
+                        total_strips: total,
+                        percent: pct,
+                        message: format!("Đang nhận diện dải {done}/{total}..."),
+                        partial_lines: partial.to_vec(),
+                        language: Some(strip_lang.to_string()),
+                    });
+                },
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = cache_dir;
+            let (_scale, planned) = compute_scale_and_strips(&crop, DEFAULT_MAX_OCR_DIM);
+            non_win_impl::run_tesseract_strips(
+                &crop,
+                planned,
+                lang,
+                &run_id,
+                &registry,
+                &child_slot,
+                |done, total, partial, strip_lang| {
+                    let pct = if total > 0 {
+                        25 + ((done * 65) / total).min(65) as u8
+                    } else {
+                        90
+                    };
+                    emit_progress(OcrProgressEvent {
+                        run_id: run_id.clone(),
+                        phase: OcrProgressPhase::Recognizing,
+                        current_strip: done,
+                        total_strips: total,
+                        percent: pct,
+                        message: format!("Đang nhận diện dải {done}/{total}..."),
+                        partial_lines: partial.to_vec(),
+                        language: Some(strip_lang.to_string()),
+                    });
+                },
+            )
+        }
+    };
+
+    let (available_languages, strip_outputs, chosen_language) = match run_result {
+        Ok(val) => val,
+        Err(err) if err == "CANCELLED" => {
+            emit_progress(OcrProgressEvent {
+                run_id,
+                phase: OcrProgressPhase::Cancelled,
+                current_strip: 0,
+                total_strips: 0,
+                percent: 0,
+                message: "Đã hủy nhận diện chữ.".to_string(),
+                partial_lines: Vec::new(),
+                language: None,
+            });
+            return Err("CANCELLED".to_string());
+        }
+        Err(err) => {
+            emit_progress(OcrProgressEvent {
+                run_id,
+                phase: OcrProgressPhase::Error,
+                current_strip: 0,
+                total_strips: 0,
+                percent: 0,
+                message: err.clone(),
+                partial_lines: Vec::new(),
+                language: None,
+            });
+            return Err(err);
+        }
+    };
+
+    let (engine_status, missing_recommended_packs, warnings) =
+        evaluate_language_packs(&available_languages);
+
+    if engine_status == OcrEngineStatus::NoPacks {
+        let msg = warnings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Windows chưa cài gói ngôn ngữ OCR.".to_string());
+        emit_progress(OcrProgressEvent {
+            run_id,
+            phase: OcrProgressPhase::Error,
+            current_strip: 0,
+            total_strips: 0,
+            percent: 0,
+            message: msg.clone(),
+            partial_lines: Vec::new(),
+            language: None,
+        });
+        return Err(msg);
+    }
+
+    emit_progress(OcrProgressEvent {
+        run_id: run_id.clone(),
+        phase: OcrProgressPhase::Merging,
+        current_strip: strip_outputs.len(),
+        total_strips: strip_outputs.len(),
+        percent: 94,
+        message: "Đang ghép dòng & khử trùng lặp...".to_string(),
+        partial_lines: Vec::new(),
+        language: Some(chosen_language.clone()),
+    });
+
+    let strip_count = strip_outputs.len();
+    let (line_boxes, words) = merge_strip_results(&strip_outputs, transform);
+    let lines: Vec<String> = line_boxes.iter().map(|l| l.text.clone()).collect();
+    let text = lines.join("\n");
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    emit_progress(OcrProgressEvent {
+        run_id: run_id.clone(),
+        phase: OcrProgressPhase::Done,
+        current_strip: strip_count,
+        total_strips: strip_count,
+        percent: 100,
+        message: "Hoàn tất nhận diện chữ.".to_string(),
+        partial_lines: Vec::new(),
+        language: Some(chosen_language.clone()),
+    });
+
+    Ok(OcrCaptureResult {
+        text,
+        lines,
+        language: if chosen_language.is_empty() {
+            lang.to_string()
+        } else {
+            chosen_language
+        },
+        available_languages,
+        line_boxes,
+        words,
+        engine_status,
+        missing_recommended_packs,
+        warnings,
+        strip_count,
+        elapsed_ms,
+        run_id,
+    })
+}
+
+/// Legacy convenience wrapper kept backwards-compatible with v3.1.4 tests and callers.
+#[allow(dead_code)]
 pub fn capture_region_text(
     x: i32,
     y: i32,
@@ -542,47 +2611,234 @@ pub fn capture_region_text(
     height: i32,
     preferred_language: Option<&str>,
 ) -> Result<OcrCaptureResult, String> {
-    if width < 4 || height < 4 {
-        return Err("Vùng chọn quá nhỏ để nhận diện chữ (tối thiểu 4×4 px).".to_string());
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        win_impl::capture_region_text(x, y, width, height, preferred_language)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        non_win_impl::capture_region_text(x, y, width, height, preferred_language)
-    }
+    let crop = capture_screen_region_bgra(x, y, width, height)?;
+    let registry = Arc::new(OcrRunRegistry::default());
+    let transform = ViewportTransform {
+        origin_x: 0,
+        origin_y: 0,
+        scale_factor: 1.0,
+        region_phys_x: x,
+        region_phys_y: y,
+    };
+    run_ocr_with_progress(
+        crop,
+        transform,
+        preferred_language,
+        "legacy".to_string(),
+        None,
+        registry,
+        |_| {},
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_compact_ocr_json_with_bom_and_multiline_text() {
-        let raw = "\u{feff}{\"text\":\"123456789012\\n987654321098\",\"lines\":[\"123456789012\",\"987654321098\"],\"language\":\"en-US\",\"availableLanguages\":[\"en-US\",\"vi-VN\"]}\r\n";
-        let parsed = parse_ocr_json(raw).expect("valid OCR JSON should parse");
-        assert_eq!(parsed.language, "en-US");
-        assert_eq!(parsed.lines, vec!["123456789012", "987654321098"]);
-        assert_eq!(parsed.available_languages, vec!["en-US", "vi-VN"]);
-        assert_eq!(parsed.text, "123456789012\n987654321098");
+    fn make_solid_image(w: u32, h: u32, bg: [u8; 4]) -> CapturedImage {
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&bg);
+        }
+        CapturedImage {
+            width: w,
+            height: h,
+            origin_x: 0,
+            origin_y: 0,
+            pixels,
+        }
+    }
+
+    fn draw_text_band(img: &mut CapturedImage, y0: u32, y1: u32, fg: [u8; 4]) {
+        for y in y0..y1.min(img.height) {
+            for x in 20..img.width.saturating_sub(20) {
+                if (x / 6) % 2 == 0 {
+                    let idx = ((y * img.width + x) * 4) as usize;
+                    img.pixels[idx..idx + 4].copy_from_slice(&fg);
+                }
+            }
+        }
     }
 
     #[test]
-    fn rejects_tiny_capture_regions() {
-        let err = capture_region_text(0, 0, 2, 2, None).unwrap_err();
-        assert!(err.contains("quá nhỏ"));
+    fn splits_tall_light_mode_image_at_blank_gaps_without_cutting_text() {
+        let mut img = make_solid_image(800, 2600, [255, 255, 255, 255]);
+        let mut line_bands = Vec::new();
+        let mut y = 40;
+        while y + 28 < 2560 {
+            draw_text_band(&mut img, y, y + 28, [20, 20, 20, 255]);
+            line_bands.push((y, y + 28));
+            y += 56; // 28px blank gap
+        }
+
+        let (_scale, strips) = compute_scale_and_strips(&img, 3200);
+        assert!(strips.len() >= 2, "expected multiple strips for tall image");
+        for strip in &strips {
+            assert!(!strip.used_fallback_cut);
+            if strip.src_y_end < img.height {
+                for &(b0, b1) in &line_bands {
+                    assert!(
+                        !(strip.src_y_end > b0 && strip.src_y_end < b1),
+                        "cut {} sliced through text band {b0}..{b1}",
+                        strip.src_y_end
+                    );
+                }
+            }
+        }
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
-    fn captures_screen_text_with_windows_ocr() {
-        let res = capture_region_text(0, 0, 320, 140, Some("auto"))
-            .expect("Windows native OCR capture should succeed");
-        assert!(!res.language.is_empty());
-        assert!(!res.available_languages.is_empty());
+    fn splits_dense_table_with_vertical_lines_or_overlap_fallback() {
+        let mut img = make_solid_image(800, 2200, [30, 34, 48, 255]);
+        // Draw continuous vertical table borders
+        for y in 0..img.height {
+            for col in [120u32, 400u32, 680u32] {
+                let idx = ((y * img.width + col) * 4) as usize;
+                img.pixels[idx..idx + 4].copy_from_slice(&[200, 200, 200, 255]);
+            }
+        }
+        // Horizontal rows on Dark Mode
+        let mut y = 30;
+        while y + 24 < 2180 {
+            draw_text_band(&mut img, y, y + 24, [235, 240, 250, 255]);
+            y += 48;
+        }
+        let (_scale, strips) = compute_scale_and_strips(&img, 3200);
+        assert!(strips.len() >= 2);
+        // Should cover entire height without losing rows
+        assert_eq!(strips.first().unwrap().src_y_start, 0);
+        assert_eq!(strips.last().unwrap().src_y_end, img.height);
+    }
+
+    #[test]
+    fn merge_deduplicates_overlapping_lines_and_normalizes_cjk() {
+        let strip0 = PlannedStrip {
+            index: 0,
+            src_y_start: 0,
+            src_y_end: 500,
+            overlap_from_prev: 0,
+            scale: 1.0,
+            pad: 20,
+            used_fallback_cut: true,
+        };
+        let strip1 = PlannedStrip {
+            index: 1,
+            src_y_start: 460,
+            src_y_end: 900,
+            overlap_from_prev: 40,
+            scale: 1.0,
+            pad: 20,
+            used_fallback_cut: false,
+        };
+        let line_a = RawLine {
+            text: "快 递 单 号 812345678901".to_string(),
+            x: 30.0,
+            y: 495.0,
+            w: 200.0,
+            h: 22.0,
+            words: vec![],
+        };
+        let line_b = RawLine {
+            text: "快 递 单 号 812345678901".to_string(),
+            x: 30.0,
+            y: 35.0, // 460 + (35 - 20) = 475 -> matches 495 - 20 = 475!
+            w: 200.0,
+            h: 22.0,
+            words: vec![RawWord {
+                text: "812345678901".to_string(),
+                x: 120.0,
+                y: 35.0,
+                w: 90.0,
+                h: 22.0,
+            }],
+        };
+        let transform = ViewportTransform {
+            origin_x: 0,
+            origin_y: 0,
+            scale_factor: 1.0,
+            region_phys_x: 100,
+            region_phys_y: 200,
+        };
+        let (lines, words) =
+            merge_strip_results(&[(strip0, vec![line_a]), (strip1, vec![line_b])], transform);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "快递单号 812345678901");
+        assert!((lines[0].x - 110.0).abs() < 0.01);
+        assert!((lines[0].y - 675.0).abs() < 0.01);
+        assert_eq!(words.len(), 1);
+    }
+
+    #[test]
+    fn evaluates_ltsc_language_packs_gracefully() {
+        let (status, missing, warnings) = evaluate_language_packs(&["en-US".to_string()]);
+        assert_eq!(status, OcrEngineStatus::PartialPacks);
+        assert_eq!(missing, vec!["vi-VN", "zh-Hans-CN"]);
+        assert!(!warnings.is_empty());
+
+        let (empty_status, _, _) = evaluate_language_packs(&[]);
+        assert_eq!(empty_status, OcrEngineStatus::NoPacks);
+
+        let (ok_status, ok_missing, ok_warn) = evaluate_language_packs(&[
+            "en-US".to_string(),
+            "vi-VN".to_string(),
+            "zh-Hans-CN".to_string(),
+        ]);
+        assert_eq!(ok_status, OcrEngineStatus::Ok);
+        assert!(ok_missing.is_empty());
+        assert!(ok_warn.is_empty());
+    }
+
+    #[test]
+    fn handles_early_run_id_cancellation() {
+        let reg = OcrRunRegistry::default();
+        assert!(!reg.cancel_run("run_early"));
+        assert!(!reg.begin_run("run_early"));
+        assert!(reg.is_cancelled("run_early"));
+        assert!(reg.begin_run("run_next"));
+    }
+
+    #[test]
+    fn parses_ppm_p6_and_bmp_roundtrip_length() {
+        let mut ppm = b"P6\n# comment\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[
+            255, 0, 0, // red
+            0, 255, 0, // green
+            0, 0, 255, // blue
+            255, 255, 255, // white
+        ]);
+        let img = parse_ppm_p6(&ppm).expect("valid ppm");
+        assert_eq!(img.width, 2);
+        assert_eq!(img.height, 2);
+        assert_eq!(&img.pixels[0..4], &[0, 0, 255, 255]); // red in BGRA
+        let bmp = img.encode_bmp_24().expect("bmp encodes");
+        // 54 header + 2 rows * (6 bytes + 2 bytes padding) = 70
+        assert_eq!(bmp.len(), 70);
+        assert_eq!(&bmp[0..2], b"BM");
+    }
+
+    #[test]
+    fn parses_tesseract_tsv_words() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t10\t20\t60\t15\t95\tHello\n\
+5\t1\t1\t1\t1\t2\t75\t20\t90\t15\t98\t812345678901\n";
+        let lines = parse_tesseract_tsv(tsv);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Hello 812345678901");
+        assert_eq!(lines[0].words.len(), 2);
+    }
+
+    #[test]
+    fn parses_worker_ndjson_ready_and_strip() {
+        let ready = parse_worker_line(
+            "\u{feff}{\"type\":\"ready\",\"availableLanguages\":[\"en-US\",\"vi-VN\"],\"maxImageDimension\":4096}",
+        )
+        .expect("ready parses");
+        assert!(matches!(ready, WorkerMessage::Ready { max_image_dimension: 4096, .. }));
+
+        let strip = parse_worker_line(
+            "{\"type\":\"strip\",\"stripIndex\":0,\"language\":\"vi-VN\",\"lines\":[{\"text\":\"Mã đơn\",\"x\":10,\"y\":12,\"w\":50,\"h\":18,\"words\":[{\"text\":\"Mã\",\"x\":10,\"y\":12,\"w\":20,\"h\":18}]}]}",
+        )
+        .expect("strip parses");
+        assert!(matches!(strip, WorkerMessage::Strip { strip_index: 0, .. }));
     }
 }

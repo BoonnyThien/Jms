@@ -361,7 +361,6 @@ select.step-input option:disabled {
   box-shadow:
     0 0 0 1px rgba(12, 14, 24, 0.65),
     0 0 18px rgba(56, 189, 248, 0.32);
-  pointer-events: none;
   z-index: 100052;
 }
 
@@ -392,4 +391,76 @@ select.step-input option:disabled {
 .snip-corner--br {
   bottom: -4px;
   right: -4px;
+}
+
+/* 8-handle Pointer-Event Resize Handles */
+.snip-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  background: #e0f2fe;
+  border: 1.5px solid #0284c7;
+  border-radius: 2px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+  z-index: 100055;
+  touch-action: none;
+  transition: transform 0.14s var(--spring-bounce), background-color 0.12s ease;
+}
+
+.snip-handle:hover {
+  transform: scale(1.25);
+  background: #38bdf8;
+}
+
+.snip-handle--nw {
+  top: -5px;
+  left: -5px;
+}
+
+.snip-handle--n {
+  top: -5px;
+  left: calc(50% - 4.5px);
+}
+
+.snip-handle--ne {
+  top: -5px;
+  right: -5px;
+}
+
+.snip-handle--e {
+  top: calc(50% - 4.5px);
+  right: -5px;
+}
+
+.snip-handle--se {
+  bottom: -5px;
+  right: -5px;
+}
+
+.snip-handle--s {
+  bottom: -5px;
+  left: calc(50% - 4.5px);
+}
+
+.snip-handle--sw {
+  bottom: -5px;
+  left: -5px;
+}
+
+.snip-handle--w {
+  top: calc(50% - 4.5px);
+  left: -5px;
+}
+
+/* Whole-word OCR interactive hitboxes */
+.ocr-word-box {
+  border-radius: 3px;
+  outline: none;
+}
+
+.ocr-word-box--selected {
+  background: rgba(56, 189, 248, 0.34);
+  border-color: rgba(125, 211, 252, 0.95);
+  box-shadow: 0 0 0 1px rgba(14, 165, 233, 0.55);
 }

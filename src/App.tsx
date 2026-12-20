@@ -2,14 +2,21 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FloatingCodeList } from './components/FloatingCodeList';
 import { FloatingControls } from './components/FloatingControls';
 import { MacroPanel, toExportSteps } from './components/MacroPanel';
+import { PinnedCard } from './components/snip/PinnedCard';
 import { TextSnipOverlay, TextSnipResultCard } from './components/TextSnipOverlay';
 import {
   DEFAULT_LAYOUT,
   DEFAULT_SETTINGS,
+  beginOcrSnapshot,
   beginTextSnip,
   bindGlobalShortcut,
+  cancelOcrRun,
   captureScreenText,
+  clearOcrSnapshot,
+  closePinItem,
+  copyImageBytes,
   copyTextToClipboard,
+  createPinItem,
   executeSequence,
   exportMacroHistory,
   getCursorViewportPos,
@@ -39,7 +46,10 @@ import {
   startRecording,
   stopPlayback,
   stopRecording,
+  subscribeOcrProgress,
+  subscribePinAppendCodes,
   subscribePlaybackEvents,
+  updatePinAlwaysOnTop,
 } from './services/tauriApi';
 import type {
   AppSettings,
@@ -50,10 +60,16 @@ import type {
   LayoutConfig,
   MacroHistoryItem,
   MacroStepPayload,
+  OcrEngineStatus,
+  OcrProgressEvent,
+  OcrSnapshotData,
+  OcrWordBox,
+  PinItem,
   PlaybackInfo,
   PlaybackStatus,
   Point2D,
   SnapGuideLines,
+  SnipPhase,
   SnipRect,
   StepAction,
   ToolbarButtonId,
@@ -73,6 +89,12 @@ interface SnipResultState {
   text: string;
   language: string;
   availableLanguages: string[];
+  words: OcrWordBox[];
+  engineStatus: OcrEngineStatus;
+  missingRecommendedPacks: string[];
+  warnings: string[];
+  stripCount: number;
+  elapsedMs: number;
   rect: SnipRect;
   anchor: Point2D;
   autoCopied: boolean;
@@ -96,6 +118,9 @@ export default function App() {
   const nextStepIdRef = useRef(1);
   const nextRippleIdRef = useRef(1);
   const snipRequestIdRef = useRef(0);
+  const activeOcrRunIdRef = useRef<string | null>(null);
+  const snapshotRef = useRef<OcrSnapshotData | null>(null);
+  const playbackStatusRef = useRef<PlaybackStatus>('idle');
   const lastIgnoreRef = useRef<boolean | null>(null);
   const isDraggingRef = useRef(false);
   const activeRunIdRef = useRef(0);
@@ -124,11 +149,16 @@ export default function App() {
   const [ripples, setRipples] = useState<Ripple[]>([]);
   const [snapGuides, setSnapGuides] = useState<SnapGuideLines | null>(null);
   const [capturingKeysCount, setCapturingKeysCount] = useState(0);
-  const [snipPhase, setSnipPhase] = useState<'idle' | 'selecting' | 'capturing'>('idle');
+  const [snipPhase, setSnipPhase] = useState<SnipPhase>('idle');
   const [capturingRect, setCapturingRect] = useState<SnipRect | null>(null);
   const [snipResult, setSnipResult] = useState<SnipResultState | null>(null);
+  const [ocrProgress, setOcrProgress] = useState<OcrProgressEvent | null>(null);
+  const [ocrSnapshotUrl, setOcrSnapshotUrl] = useState<string | null>(null);
+  const [fallbackPins, setFallbackPins] = useState<PinItem[]>([]);
   const [ocrLanguage, setOcrLanguage] = useState<string>('auto');
   const [isRescanningOcr, setIsRescanningOcr] = useState(false);
+
+  playbackStatusRef.current = playbackStatus;
 
   const isRunning = playbackStatus === 'running';
   const isPaused = playbackStatus === 'paused';
@@ -318,17 +348,13 @@ export default function App() {
       };
     }
 
-    if (snipPhase === 'selecting') {
+    if (
+      snipPhase === 'selecting' ||
+      snipPhase === 'adjusting' ||
+      snipPhase === 'annotating'
+    ) {
       lastIgnoreRef.current = false;
       void beginTextSnip();
-      return () => {
-        cancelled = true;
-        lastIgnoreRef.current = null;
-      };
-    }
-
-    if (snipPhase === 'capturing') {
-      void updateClickThrough(true, true);
       return () => {
         cancelled = true;
         lastIgnoreRef.current = null;
@@ -342,21 +368,49 @@ export default function App() {
         return;
       }
 
+      if (snipPhase === 'capturing') {
+        const banner = document.querySelector<HTMLElement>(
+          '[data-testid="ocr-progress-banner"] button',
+        );
+        if (!banner) {
+          await updateClickThrough(true);
+          return;
+        }
+        try {
+          const cursor = await getCursorViewportPos();
+          if (cancelled) return;
+          const r = banner.getBoundingClientRect();
+          const hit =
+            cursor.x >= r.left - 8 &&
+            cursor.x <= r.right + 8 &&
+            cursor.y >= r.top - 8 &&
+            cursor.y <= r.bottom + 8;
+          await updateClickThrough(!hit);
+        } catch {
+          // Ignore transient cursor query errors
+        }
+        return;
+      }
+
       const keyMenuEl = document.querySelector<HTMLDivElement>(
         '[data-key-combo-menu="true"]',
+      );
+      const pinEls = Array.from(
+        document.querySelectorAll<HTMLDivElement>('[data-pin-card="true"]'),
       );
 
       const targets = (
         isRunning
           ? [fabRef.current]
           : layout.ghostMode
-            ? [fabRef.current, snipResultRef.current, keyMenuEl]
+            ? [fabRef.current, snipResultRef.current, keyMenuEl, ...pinEls]
             : [
                 fabRef.current,
                 panelRef.current,
                 codeListRef.current,
                 snipResultRef.current,
                 keyMenuEl,
+                ...pinEls,
               ]
       ).filter((el): el is HTMLDivElement => el !== null);
 
@@ -402,6 +456,7 @@ export default function App() {
     isCapturingKey,
     snipPhase,
     snipResult,
+    fallbackPins.length,
     layout.ghostMode,
     layout.panelOpen,
     layout.codeListOpen,
@@ -630,35 +685,56 @@ export default function App() {
     }));
   }, [updateLayout]);
 
+  const releaseOcrSnapshot = useCallback(() => {
+    if (snapshotRef.current) {
+      snapshotRef.current.revoke();
+      snapshotRef.current = null;
+    }
+    setOcrSnapshotUrl(null);
+    void clearOcrSnapshot();
+  }, []);
+
+  const handleCloseSnipResult = useCallback(() => {
+    setSnipResult(null);
+    releaseOcrSnapshot();
+  }, [releaseOcrSnapshot]);
+
   const handleCancelTextSnip = useCallback(() => {
     snipRequestIdRef.current += 1;
+    const activeRun = activeOcrRunIdRef.current;
+    activeOcrRunIdRef.current = null;
+    if (activeRun) {
+      void cancelOcrRun(activeRun);
+    }
+    setOcrProgress(null);
     setSnipPhase('idle');
     setCapturingRect(null);
-  }, []);
+    setIsRescanningOcr(false);
+    releaseOcrSnapshot();
+  }, [releaseOcrSnapshot]);
 
   const handleStartTextSnip = useCallback(() => {
     if (isRecording || isRunning) return;
-    if (snipPhase === 'selecting') {
+    if (
+      snipPhase === 'selecting' ||
+      snipPhase === 'adjusting' ||
+      snipPhase === 'annotating'
+    ) {
       handleCancelTextSnip();
       return;
     }
     if (snipPhase === 'capturing') return;
+    const startSeq = ++snipRequestIdRef.current;
     setErrorMessage(null);
     setSnipResult(null);
     setCapturingRect(null);
+    setOcrProgress(null);
+    releaseOcrSnapshot();
     lastIgnoreRef.current = null;
-    void beginTextSnip();
     setSnipPhase('selecting');
-  }, [isRecording, isRunning, snipPhase, handleCancelTextSnip]);
 
-  const handleSnipRegionSelected = useCallback(
-    async (rect: SnipRect, langOverride?: string) => {
-      const requestId = ++snipRequestIdRef.current;
-      const targetLang = langOverride ?? ocrLanguage;
-      setCapturingRect(rect);
-      setSnipPhase('capturing');
-
-      // Wait two animation frames + brief settle delay so overlay pixels clear before OS screen capture
+    void (async () => {
+      // Wait 2 animation frames + brief settle delay so overlay panels disappear before OS snapshot
       await new Promise<void>((resolve) => {
         window.requestAnimationFrame(() => {
           window.requestAnimationFrame(() => {
@@ -666,6 +742,53 @@ export default function App() {
           });
         });
       });
+      if (snipRequestIdRef.current !== startSeq) return;
+      try {
+        const snap = await beginOcrSnapshot();
+        if (snipRequestIdRef.current !== startSeq) {
+          snap.revoke();
+          void clearOcrSnapshot();
+          return;
+        }
+        snapshotRef.current = snap;
+        setOcrSnapshotUrl(snap.imageUrl);
+      } catch {
+        // Proceed smoothly even if live snapshot isn't available; OCR falls back to live capture
+      } finally {
+        if (snipRequestIdRef.current === startSeq) {
+          void beginTextSnip();
+        }
+      }
+    })();
+  }, [isRecording, isRunning, snipPhase, handleCancelTextSnip, releaseOcrSnapshot]);
+
+  const handleSnipRegionSelected = useCallback(
+    async (rect: SnipRect, langOverride?: string) => {
+      const requestId = ++snipRequestIdRef.current;
+      const runId = `ocr_${requestId}_${Date.now()}`;
+      activeOcrRunIdRef.current = runId;
+      const targetLang = langOverride ?? ocrLanguage;
+      setCapturingRect(rect);
+      setOcrProgress({
+        runId,
+        phase: 'capturing',
+        currentStrip: 0,
+        totalStrips: 0,
+        percent: 5,
+        message: 'Đang chuẩn bị cắt vùng ảnh trên RAM...',
+      });
+      setSnipPhase('capturing');
+
+      const hasSnap = snapshotRef.current !== null;
+      if (!hasSnap) {
+        await new Promise<void>((resolve) => {
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
+              window.setTimeout(resolve, 45);
+            });
+          });
+        });
+      }
 
       if (snipRequestIdRef.current !== requestId) return;
 
@@ -676,8 +799,15 @@ export default function App() {
           rect.width,
           rect.height,
           targetLang,
+          runId,
+          hasSnap,
         );
-        if (snipRequestIdRef.current !== requestId) return;
+        if (
+          snipRequestIdRef.current !== requestId ||
+          activeOcrRunIdRef.current !== runId
+        ) {
+          return;
+        }
 
         let autoCopied = false;
         if (result.text.trim().length > 0) {
@@ -693,6 +823,12 @@ export default function App() {
           text: result.text,
           language: result.language,
           availableLanguages: result.availableLanguages ?? [],
+          words: result.words ?? [],
+          engineStatus: result.engineStatus ?? 'ok',
+          missingRecommendedPacks: result.missingRecommendedPacks ?? [],
+          warnings: result.warnings ?? [],
+          stripCount: result.stripCount ?? 1,
+          elapsedMs: result.elapsedMs ?? 0,
           rect,
           anchor: {
             x: rect.x,
@@ -701,11 +837,17 @@ export default function App() {
           autoCopied,
         });
       } catch (err) {
-        if (snipRequestIdRef.current === requestId) {
-          setErrorMessage(String(err));
+        const msg = String(err);
+        if (
+          snipRequestIdRef.current === requestId &&
+          !msg.includes('CANCELLED')
+        ) {
+          setErrorMessage(msg);
         }
       } finally {
         if (snipRequestIdRef.current === requestId) {
+          activeOcrRunIdRef.current = null;
+          setOcrProgress(null);
           setSnipPhase('idle');
           setCapturingRect(null);
           setIsRescanningOcr(false);
@@ -714,6 +856,78 @@ export default function App() {
     },
     [ocrLanguage],
   );
+
+  const handleCreatePin = useCallback(
+    async (payload: {
+      imageDataUrl: string | null;
+      text: string;
+      width: number;
+      height: number;
+      x: number;
+      y: number;
+      initialView: 'image' | 'text';
+    }) => {
+      try {
+        const created = await createPinItem({
+          ...payload,
+          alwaysOnTop: true,
+        });
+        if (!created.nativeWindow) {
+          setFallbackPins((prev) => [...prev, created]);
+        }
+        // Close snipping selection after pinning an image directly from overlay
+        if (snipPhase !== 'idle') {
+          snipRequestIdRef.current += 1;
+          setSnipPhase('idle');
+          setCapturingRect(null);
+          if (!snipResult) releaseOcrSnapshot();
+        }
+      } catch (err) {
+        setErrorMessage(String(err));
+      }
+    },
+    [snipPhase, snipResult, releaseOcrSnapshot],
+  );
+
+  const handleCloseFallbackPin = useCallback((id: string) => {
+    setFallbackPins((prev) => prev.filter((p) => p.id !== id));
+    void closePinItem(id);
+  }, []);
+
+  // Subscribe to OCR incremental progress events (filtered strictly by active runId)
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    void subscribeOcrProgress((event) => {
+      if (disposed) return;
+      if (!activeOcrRunIdRef.current || event.runId !== activeOcrRunIdRef.current) {
+        return;
+      }
+      setOcrProgress(event);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+    });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Cleanup RAM snapshot if App unmounts
+  useEffect(() => {
+    return () => {
+      if (snapshotRef.current) {
+        snapshotRef.current.revoke();
+        snapshotRef.current = null;
+      }
+    };
+  }, []);
 
   const handleChangeOcrLanguage = useCallback(
     (nextLang: string) => {
@@ -1274,17 +1488,53 @@ export default function App() {
     void saveCodeQueueState(nextQueue);
   };
 
-  const handleAppendCodesToList1 = (codes: string[]) => {
-    if (codes.length === 0) return;
-    const nextList1 = [...codeQueue.list1, ...codes];
-    syncCodeQueue({
-      list1: nextList1,
-      list2: codeQueue.list2,
-      initialBatch:
-        codeQueue.list2.length === 0 ? [...nextList1] : codeQueue.initialBatch,
+  const handleAppendCodesToList1 = useCallback(
+    (codes: string[], dedupe = false) => {
+      if (codes.length === 0) return;
+      if (playbackStatusRef.current === 'running') {
+        setErrorMessage('Hãy Tạm dừng hoặc Dừng macro trước khi thêm mã vào List 1.');
+        return;
+      }
+      setCodeQueue((prev) => {
+        const additions = dedupe
+          ? codes.filter((c, i) => !prev.list1.includes(c) && codes.indexOf(c) === i)
+          : codes;
+        if (additions.length === 0) return prev;
+        const nextList1 = [...prev.list1, ...additions];
+        const nextQueue: CodeQueueState = {
+          list1: nextList1,
+          list2: prev.list2,
+          initialBatch: prev.list2.length === 0 ? [...nextList1] : prev.initialBatch,
+        };
+        void saveCodeQueueState(nextQueue);
+        return nextQueue;
+      });
+      updateLayout((prev) => ({ ...prev, codeListOpen: true }));
+    },
+    [updateLayout],
+  );
+
+  // Listen for codes sent from standalone native Pin windows
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    void subscribePinAppendCodes((codes) => {
+      if (disposed) return;
+      handleAppendCodesToList1(codes, false);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
     });
-    updateLayout((prev) => ({ ...prev, codeListOpen: true }));
-  };
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [handleAppendCodesToList1]);
 
   const handleToggleButtonVisibility = (id: ToolbarButtonId) => {
     updateLayout((prev) => {
@@ -1337,9 +1587,24 @@ export default function App() {
       {snipPhase !== 'idle' && (
         <TextSnipOverlay
           phase={snipPhase}
+          snapshotUrl={ocrSnapshotUrl}
           capturingRect={capturingRect}
+          progress={ocrProgress}
           hotkeyLabel={settings.hotkeys.snipText}
-          onRegionSelected={(rect) => void handleSnipRegionSelected(rect)}
+          onPhaseChange={(next) => setSnipPhase(next)}
+          onRegionOcr={(rect) => void handleSnipRegionSelected(rect)}
+          onCopyImage={copyImageBytes}
+          onPinImage={(payload) =>
+            handleCreatePin({
+              imageDataUrl: payload.imageDataUrl,
+              text: '',
+              width: payload.width,
+              height: payload.height,
+              x: payload.x,
+              y: payload.y,
+              initialView: 'image',
+            })
+          }
           onCancel={handleCancelTextSnip}
         />
       )}
@@ -1351,17 +1616,59 @@ export default function App() {
           language={snipResult.language}
           availableLanguages={snipResult.availableLanguages}
           selectedLanguage={ocrLanguage}
+          words={snipResult.words}
+          rect={snipResult.rect}
+          snapshotUrl={ocrSnapshotUrl}
+          engineStatus={snipResult.engineStatus}
+          missingRecommendedPacks={snipResult.missingRecommendedPacks}
+          warnings={snipResult.warnings}
+          stripCount={snipResult.stripCount}
+          elapsedMs={snipResult.elapsedMs}
           isRescanning={isRescanningOcr}
           anchor={snipResult.anchor}
           autoCopied={snipResult.autoCopied}
+          isPlaybackRunning={isRunning}
           onCopy={copyTextToClipboard}
           onChangeLanguage={handleChangeOcrLanguage}
           onAppendCodesToList1={handleAppendCodesToList1}
+          onPinResult={handleCreatePin}
           onSnipAgain={handleStartTextSnip}
           onDraggingChange={handleDraggingChange}
-          onClose={() => setSnipResult(null)}
+          onClose={handleCloseSnipResult}
         />
       )}
+
+      {/* Fallback in-overlay Pinned cards (Web Preview & Wayland fallback) */}
+      {!isSnipping &&
+        fallbackPins.map((pin) => (
+          <PinnedCard
+            key={pin.id}
+            item={pin}
+            standalone={false}
+            onToggleAlwaysOnTop={(id, next) => void updatePinAlwaysOnTop(id, next)}
+            onCopyText={copyTextToClipboard}
+            onCopyImage={async (dataUrl) => {
+              const img = new Image();
+              await new Promise<void>((res, rej) => {
+                img.onload = () => res();
+                img.onerror = () => rej(new Error('Image decode failed'));
+                img.src = dataUrl;
+              });
+              const c = document.createElement('canvas');
+              c.width = img.naturalWidth || 1;
+              c.height = img.naturalHeight || 1;
+              const ctx = c.getContext('2d');
+              if (ctx) {
+                ctx.drawImage(img, 0, 0);
+                const d = ctx.getImageData(0, 0, c.width, c.height);
+                await copyImageBytes(c.width, c.height, new Uint8Array(d.data));
+              }
+            }}
+            onAppendCodesToList1={(codes) => handleAppendCodesToList1(codes, false)}
+            onClose={handleCloseFallbackPin}
+            onDraggingChange={handleDraggingChange}
+          />
+        ))}
 
       {/* ═══════ FLOATING CONTROLS (FAB / TOOLBAR) ═══════ */}
       {!isSnipping && (

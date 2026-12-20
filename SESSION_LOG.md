@@ -296,3 +296,19 @@
   ```bash
   git checkout main && git reset --hard 6bd5f41
   ```
+
+---
+
+## Phiên #14 — Merge `main` & Phát hành Tag `v3.2.1` (`DONE`)
+* **Thời gian:** `2026-12-20 21:38 (+07:00)`
+* **Nhánh:** `feat/003-perf-polish` $\rightarrow$ `main`
+* **Rollback To (Trước phiên):** `6bd5f41` (`v3.2.0`)
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * Đồng bộ nâng phiên bản lên **`3.2.1`** tại `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`.
+  * Hợp nhất fast-forward nhánh `feat/003-perf-polish` (`076c2c6`, `0136722`, `c5ad6e6`) vào `main`, tạo annotated tag **`v3.2.1`** và đẩy lên `origin` để `.github/workflows/release.yml` tự động build & phát hành Windows (`.exe`/`.msi`) và Linux (`.AppImage`/`.deb`) với `[profile.release]` tối ưu mới (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, bảo toàn `crate-type = ["rlib"]` và unwind mặc định).
+* **Kiểm tra:** `npm run build` (`coordinate-auto-clicker@3.2.1`), `cargo check --offline`, `cargo clippy --offline -- -D warnings`, và `cargo test --offline --lib` (`26/26 PASS`) đạt `0` lỗi / `0` cảnh báo.
+* **Lệnh khôi phục `main` về `v3.2.0` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard 6bd5f41
+  ```

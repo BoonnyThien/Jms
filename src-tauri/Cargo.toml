@@ -1,6 +1,6 @@
 [package]
 name = "coordinate-auto-clicker"
-version = "3.2.0"
+version = "3.2.1"
 description = "Coordinate Auto-Clicker - Tự động click theo tọa độ"
 authors = ["BoonnyThien"]
 edition = "2021"

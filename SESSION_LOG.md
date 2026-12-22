@@ -352,3 +352,29 @@
   ```bash
   git checkout main && git reset --hard 2466c09
   ```
+
+---
+
+## Phiên #17 — Sửa lỗi OCR Windows, hỗ trợ Tiếng Việt (Tesseract), cắt text khi thu nhỏ & Phát hành `v3.2.3` (`DONE`)
+* **Thời gian:** `2026-12-22 22:22 (+07:00)`
+* **Nhánh:** `main`
+* **Rollback To (Trước phiên):** `21adee7` (`v3.2.2`)
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * `src-tauri/src/ocr.rs`:
+    * Sửa lỗi `CreateCopyFromBuffer` trên Windows PowerShell 5.1 bằng `[System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes)` (zero-copy `IBuffer`) và nạp sẵn `Windows.Media.Ocr.OcrResult`.
+    * Tích hợp bộ máy OCR kép trên Windows (**Tesseract `vie+eng`** + **`Windows.Media.Ocr`** tự động dự phòng): dùng cờ nội tuyến `--dpi 300 -c tessedit_create_tsv=1 -c tessedit_create_txt=0` (không lệ thuộc `configs/tsv`), bổ sung lọc làm nét 3×3 `sharpen_bgra_for_ocr`, nâng cấp `to_high_contrast_bgra` theo phân vị `1%–99%`, phóng đại thích ứng (`3.0x`/`2.0x`/`1.5x`), và cài nhanh 1-click Tesseract OCR + `vie.traineddata` (`tessdata_best`) qua `winget`/`curl.exe`.
+    * Bổ sung unit test `sharpen_and_ocr_capability_mapping_work`, `windows_ocr_worker_accepts_bgra_buffer_and_reuses_warm_worker`, và `windows_auto_ocr_reads_real_vietnamese_light_and_dark_mode`.
+  * `src-tauri/src/lib.rs`:
+    * Hỗ trợ cắt text khi cửa sổ đang thu nhỏ xuống Taskbar (`begin_ocr_snapshot` chụp sạch màn hình theo vị trí con trỏ trước khi mở lại, `begin_text_snip` tự `unminimize`/`show`/`maximize`/`focus`), thêm lệnh `minimize_main_window` và `install_windows_ocr_pack`.
+  * `src/App.tsx`, `src/components/TextSnipOverlay.tsx`, `src/components/FloatingControls.tsx`, `src/services/tauriApi.ts`, `src/types/macro.ts`:
+    * Thêm trạng thái `isPreparingSnapshot` để ẩn hoàn toàn màn mờ Spotlight trước khi chụp RAM (giữ 100% độ tương phản gốc), tránh treo `requestAnimationFrame` khi cửa sổ thu nhỏ, tự thu nhỏ lại khi đóng/hủy, bổ sung hit-test cho `WordSelectionLayer`, loại bỏ dropdown chọn ngôn ngữ (tự nhận diện nội dung), thêm nút `—` thu nhỏ xuống Taskbar và nút cắt nhanh `✂` trên nút nổi tròn thu gọn.
+  * Đồng bộ nâng phiên bản lên **`3.2.3`** tại `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json` và phát hành tag **`v3.2.3`**.
+* **Kiểm tra:**
+  * `npm run build` (`coordinate-auto-clicker@3.2.3`): **`0` lỗi**.
+  * `cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings`: **`0` lỗi, `0` cảnh báo**.
+  * `cargo test --manifest-path src-tauri/Cargo.toml --lib`: **`32/32 PASS`** (bao gồm test OCR tiếng Việt thực tế cả nền sáng lẫn nền tối trên Windows).
+* **Lệnh khôi phục `main` về `v3.2.2` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard 21adee7
+  ```

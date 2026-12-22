@@ -14,23 +14,51 @@ pub fn is_worker_expired(last_used: Instant, now: Instant, ttl: Duration) -> boo
     now.saturating_duration_since(last_used) >= ttl
 }
 
-/// Fast pure-Rust grayscale contrast stretch + optional inversion for Dark Mode / low-contrast strips.
-/// Replaces the slow scalar PowerShell 5.1 pixel loop.
+/// Fast pure-Rust grayscale contrast stretch (1%–99% percentile bounds) + optional inversion
+/// for Dark Mode / low-contrast strips. Preserves delicate Vietnamese stacked diacritics.
 #[allow(dead_code)]
 pub fn to_high_contrast_bgra(src: &CapturedImage, invert: bool) -> CapturedImage {
     let len = src.pixels.len();
     let mut dst = vec![0u8; len];
-    let mut min_l: u8 = 255;
-    let mut max_l: u8 = 0;
+    let mut hist = [0u32; 256];
+    let mut total: u32 = 0;
 
     for px in src.pixels.as_chunks::<4>().0 {
-        let l = (((29 * (px[0] as u32)) + (150 * (px[1] as u32)) + (77 * (px[2] as u32))) >> 8) as u8;
-        if l < min_l {
-            min_l = l;
+        let l = (((29 * (px[0] as u32)) + (150 * (px[1] as u32)) + (77 * (px[2] as u32))) >> 8) as usize;
+        hist[l.min(255)] += 1;
+        total += 1;
+    }
+
+    let lo_target = if total >= 100 { total / 100 } else { 0 };
+    let hi_target = if total >= 100 {
+        total.saturating_sub(total / 100).max(1)
+    } else {
+        total.max(1)
+    };
+
+    let mut acc = 0u32;
+    let mut min_l: u8 = 0;
+    for (v, &c) in hist.iter().enumerate() {
+        acc += c;
+        if acc > lo_target {
+            min_l = v as u8;
+            break;
         }
-        if l > max_l {
-            max_l = l;
+    }
+
+    let mut acc_hi = 0u32;
+    let mut max_l: u8 = 255;
+    for (v, &c) in hist.iter().enumerate() {
+        acc_hi += c;
+        if acc_hi >= hi_target {
+            max_l = v as u8;
+            break;
         }
+    }
+
+    if max_l <= min_l {
+        min_l = 0;
+        max_l = 255;
     }
 
     let span = (max_l.saturating_sub(min_l)).max(1) as f32;
@@ -44,11 +72,11 @@ pub fn to_high_contrast_bgra(src: &CapturedImage, invert: bool) -> CapturedImage
         .zip(dst.as_chunks_mut::<4>().0.iter_mut())
     {
         let l = (((29 * (sp[0] as u32)) + (150 * (sp[1] as u32)) + (77 * (sp[2] as u32))) >> 8) as f32;
-        let mut norm = (l - min_f) / span;
+        let mut norm = ((l - min_f) / span).clamp(0.0, 1.0);
         if invert {
             norm = 1.0 - norm;
         }
-        norm = ((norm - 0.5) * 1.45 + 0.5).clamp(0.0, 1.0);
+        norm = ((norm - 0.5) * 1.24 + 0.5).clamp(0.0, 1.0);
         let v = (norm * 255.0).round() as u8;
         dp[0] = v;
         dp[1] = v;
@@ -65,11 +93,58 @@ pub fn to_high_contrast_bgra(src: &CapturedImage, invert: bool) -> CapturedImage
     }
 }
 
+/// Fast pure-Rust 3×3 unsharp mask to keep small Vietnamese tone marks (`ệ`, `ắ`, `ữ`, `ở`)
+/// crisp after bilinear upscaling without halo artifacts.
+#[allow(dead_code)]
+pub fn sharpen_bgra_for_ocr(src: &CapturedImage, amount: f32) -> CapturedImage {
+    let w = src.width as usize;
+    let h = src.height as usize;
+    if w < 3 || h < 3 || amount <= 0.0 {
+        return src.clone();
+    }
+
+    let mut dst = src.pixels.clone();
+    let stride = w * 4;
+    let k = amount.clamp(0.0, 1.5);
+
+    for y in 1..(h - 1) {
+        let row = y * stride;
+        let up = (y - 1) * stride;
+        let down = (y + 1) * stride;
+        for x in 1..(w - 1) {
+            let i = row + x * 4;
+            let left = i - 4;
+            let right = i + 4;
+            let top = up + x * 4;
+            let bot = down + x * 4;
+            for c in 0..3 {
+                let center = src.pixels[i + c] as f32;
+                let avg = (src.pixels[left + c] as f32
+                    + src.pixels[right + c] as f32
+                    + src.pixels[top + c] as f32
+                    + src.pixels[bot + c] as f32)
+                    * 0.25;
+                let sharp = (center + (center - avg) * k).round().clamp(0.0, 255.0) as u8;
+                dst[i + c] = sharp;
+            }
+            dst[i + 3] = 255;
+        }
+    }
+
+    CapturedImage {
+        width: src.width,
+        height: src.height,
+        origin_x: src.origin_x,
+        origin_y: src.origin_y,
+        pixels: dst,
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 const DEFAULT_MAX_OCR_DIM: u32 = 3200;
 const STRIP_TARGET_SCALED_H: u32 = 1120;
 const STRIP_MAX_SCALED_H: u32 = 1480;
-const STRIP_PAD: u32 = 20;
+const STRIP_PAD: u32 = 24;
 const MAX_CANCELLED_HISTORY: usize = 64;
 
 type StripBatchOutput = (Vec<String>, Vec<(PlannedStrip, Vec<RawLine>)>, String);
@@ -217,6 +292,8 @@ pub struct OcrSnapshotMeta {
     pub scale_factor: f64,
     pub logical_width: f64,
     pub logical_height: f64,
+    #[serde(default)]
+    pub was_minimized: bool,
 }
 
 /// In-memory freeze-frame snapshot holder cleared when snipping ends.
@@ -260,6 +337,12 @@ impl OcrSessionCache {
             }
         }
         img.encode_bmp_24()
+    }
+
+    pub fn origin(&self) -> Option<(i32, i32)> {
+        let guard = self.inner.lock().ok()?;
+        let (_, img) = guard.as_ref()?;
+        Some((img.origin_x, img.origin_y))
     }
 
     pub fn clear(&self) {
@@ -657,13 +740,14 @@ pub fn evaluate_language_packs(
 }
 
 /// Compute adaptive upscale factor for OCR strips while honoring `max_ocr_dim`.
+/// Upscaling small/medium UI text keeps Vietnamese stacked diacritics (`ệ`, `ắ`, `ữ`) legible.
 pub fn compute_adaptive_scale(width: u32, height: u32, pad: u32, max_ocr_dim: u32) -> f32 {
-    let base_scale: f32 = if height < 64 || width < 240 {
+    let base_scale: f32 = if height < 96 || width < 320 {
         3.0
-    } else if width < 1100 && height < 750 {
+    } else if width < 1500 && height < 1000 {
         2.0
     } else {
-        1.0
+        1.5
     };
 
     let safe_max = max_ocr_dim.max(512).saturating_sub(pad.saturating_mul(2)) as f32;
@@ -1327,11 +1411,14 @@ fn merge_strip_results(
     (merged, all_words)
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const MAX_PPM_DIM: u32 = 16_384;
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const MAX_PPM_PIXELS: usize = 64_000_000;
 
 /// Parse binary PPM (`P6`) bytes (8-bit and 16-bit, `maxval` `1..=65535`)
 /// emitted by `grim -t ppm -` / `magick` / `import ... ppm:-`.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn parse_ppm_p6(bytes: &[u8]) -> Result<CapturedImage, String> {
     let mut i = 0usize;
     let mut tokens: Vec<&[u8]> = Vec::with_capacity(4);
@@ -1611,7 +1698,8 @@ fn parse_worker_line(line: &str) -> Result<WorkerMessage, String> {
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::{
-        is_worker_expired, parse_worker_line, sample_luminance_and_edge, scale_and_pad_bgra,
+        encode_ppm_p6, is_worker_expired, parse_tesseract_tsv, parse_worker_line,
+        sample_luminance_and_edge, scale_and_pad_bgra, sharpen_bgra_for_ocr,
         to_high_contrast_bgra, CapturedImage, OcrRunRegistry, PlannedStrip, RawLine,
         WorkerMessage, WARM_WORKER_TTL,
     };
@@ -1620,7 +1708,7 @@ mod win_impl {
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
@@ -1745,7 +1833,8 @@ mod win_impl {
         unsafe {
             let hmod = GetModuleHandleW(user32.as_ptr());
             if !hmod.is_null() {
-                let proc_ptr = GetProcAddress(hmod, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                let proc_ptr =
+                    GetProcAddress(hmod, c"SetProcessDpiAwarenessContext".as_ptr().cast::<u8>());
                 if !proc_ptr.is_null() {
                     type SetCtxFn = unsafe extern "system" fn(isize) -> i32;
                     let func: SetCtxFn = std::mem::transmute(proc_ptr);
@@ -1884,10 +1973,10 @@ function Await-WinRt($WinRtTask, $ResultType) {
 }
 
 [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
 [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
 [Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
 [Windows.Graphics.Imaging.BitmapAlphaMode, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
-[Windows.Security.Cryptography.CryptographicBuffer, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
 
 $availableObjs = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages)
 $availableTags = @($availableObjs | ForEach-Object { [string]$_.LanguageTag })
@@ -1926,7 +2015,7 @@ function Create-EngineForTag($tag) {
 }
 
 function Run-OcrBgra([byte[]]$bytes, [int]$w, [int]$h, $engine) {
-    $ibuf = [Windows.Security.Cryptography.CryptographicBuffer]::CreateFromByteArray($bytes)
+    $ibuf = [System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes)
     $softBmp = [Windows.Graphics.Imaging.SoftwareBitmap]::CreateCopyFromBuffer(
         $ibuf,
         [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,
@@ -1980,9 +2069,16 @@ function Run-OcrBgra([byte[]]$bytes, [int]$w, [int]$h, $engine) {
         }
     }
     $langTag = if ($engine.RecognizerLanguage) { [string]$engine.RecognizerLanguage.LanguageTag } else { "unknown" }
+    $joinedAll = ($linesOut | ForEach-Object { $_.text }) -join "`n"
+    $viChars = ([regex]::Matches($joinedAll, '[\u00C0-\u024F\u1E00-\u1EFF]')).Count
+    $cjkChars = ([regex]::Matches($joinedAll, '[\u3400-\u9FFF]')).Count
+    $noiseChars = ([regex]::Matches($joinedAll, "(?<=[A-Za-z])['`^~]|['`^~](?=[A-Za-z])")).Count
+    $quality = $score + ($viChars * 4) + ($cjkChars * 2) - ($noiseChars * 2)
     return [PSCustomObject]@{
         lines = $linesOut
         score = $score
+        viChars = $viChars
+        quality = $quality
         language = $langTag
     }
 }
@@ -2036,14 +2132,36 @@ try {
             if ($chosen) { $engines += $chosen }
         }
         if ($engines.Count -eq 0) {
-            $primary = Create-EngineForTag "auto"
-            if ($primary) { $engines += $primary }
-            $primaryTag = if ($primary -and $primary.RecognizerLanguage) { [string]$primary.RecognizerLanguage.LanguageTag } else { "" }
+            # Prefer Vietnamese OCR engine first in Auto mode when installed:
+            # vi-VN accurately reads Vietnamese diacritics, ASCII English, and 12-digit codes.
+            $addedTags = @()
             foreach ($lo in $availableObjs) {
                 $t = [string]$lo.LanguageTag
-                if ($t -ine $primaryTag -and ($t -like "vi*" -or $t -like "zh*")) {
+                if ($t -like "vi*") {
+                    $viEng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lo)
+                    if ($viEng) {
+                        $engines += $viEng
+                        $addedTags += $t.ToLowerInvariant()
+                    }
+                }
+            }
+            $primary = Create-EngineForTag "auto"
+            if ($primary) {
+                $pTag = if ($primary.RecognizerLanguage) { ([string]$primary.RecognizerLanguage.LanguageTag).ToLowerInvariant() } else { "" }
+                if (-not ($addedTags -contains $pTag)) {
+                    $engines += $primary
+                    $addedTags += $pTag
+                }
+            }
+            foreach ($lo in $availableObjs) {
+                $t = [string]$lo.LanguageTag
+                $tl = $t.ToLowerInvariant()
+                if (-not ($addedTags -contains $tl) -and $t -like "zh*") {
                     $alt = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lo)
-                    if ($alt) { $engines += $alt }
+                    if ($alt) {
+                        $engines += $alt
+                        $addedTags += $tl
+                    }
                 }
             }
         }
@@ -2056,10 +2174,19 @@ try {
         $best = Run-OcrBgra $bgraBytes $w $h $engines[0]
         if ($engines.Count -gt 1) {
             for ($i = 1; $i -lt $engines.Count; $i++) {
+                $candTag = if ($engines[$i].RecognizerLanguage) { [string]$engines[$i].RecognizerLanguage.LanguageTag } else { "" }
+                # If Vietnamese engine already found clear Vietnamese diacritics, skip English fallback
+                if ($best.language -like "vi*" -and $best.viChars -ge 2 -and $candTag -like "en*") {
+                    continue
+                }
                 $altRes = Run-OcrBgra $bgraBytes $w $h $engines[$i]
-                $joinedAlt = ($altRes.lines | ForEach-Object { $_.text }) -join "`n"
-                $hasUnicode = $joinedAlt -match '[^\x00-\x7F]'
-                if ($altRes.score -gt $best.score -or ($hasUnicode -and $altRes.score -ge [Math]::Max(1, $best.score - 2))) {
+                $preferAlt = $false
+                if ($altRes.quality -gt $best.quality) {
+                    $preferAlt = $true
+                } elseif ($altRes.viChars -gt $best.viChars -and $altRes.score -ge [Math]::Max(1, $best.score - 4)) {
+                    $preferAlt = $true
+                }
+                if ($preferAlt) {
                     $best = $altRes
                 }
             }
@@ -2081,6 +2208,7 @@ try {
 
     static SCRIPT_PATH_CACHE: OnceLock<PathBuf> = OnceLock::new();
     static WARM_WORKER: OnceLock<Mutex<Option<WarmWinWorker>>> = OnceLock::new();
+    static WINRT_LANGS_CACHE: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
 
     struct WarmWinWorker {
         child_slot: Arc<Mutex<Option<Child>>>,
@@ -2136,6 +2264,273 @@ try {
         if let Some(worker) = taken {
             worker.shutdown();
         }
+        if let Ok(mut cached) = WINRT_LANGS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+            *cached = None;
+        }
+    }
+
+    fn resolve_app_data_dir(cache_dir: Option<&PathBuf>) -> Option<PathBuf> {
+        if let Some(dir) = cache_dir {
+            if let Some(parent) = dir.parent() {
+                return Some(parent.to_path_buf());
+            }
+        }
+        std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("com.autoclicker.app"))
+    }
+
+    fn find_tesseract_exe(app_data_dir: Option<&PathBuf>) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(data_dir) = app_data_dir {
+            candidates.push(data_dir.join("ocr").join("tesseract").join("tesseract.exe"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("Tesseract-OCR")
+                    .join("tesseract.exe"),
+            );
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join("Tesseract-OCR").join("tesseract.exe"));
+        }
+        if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+            candidates.push(
+                PathBuf::from(pf86)
+                    .join("Tesseract-OCR")
+                    .join("tesseract.exe"),
+            );
+        }
+        for path in candidates {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for entry in std::env::split_paths(&path_var) {
+                let candidate = entry.join("tesseract.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_vietnamese_tessdata(
+        app_data_dir: Option<&PathBuf>,
+        exe_path: &Path,
+    ) -> Option<PathBuf> {
+        if let Some(data_dir) = app_data_dir {
+            let app_tessdata = data_dir.join("ocr").join("tessdata");
+            if app_tessdata.join("vie.traineddata").is_file() {
+                return Some(app_tessdata);
+            }
+        }
+        if let Some(parent) = exe_path.parent() {
+            let sys_tessdata = parent.join("tessdata");
+            if sys_tessdata.join("vie.traineddata").is_file() {
+                return Some(sys_tessdata);
+            }
+        }
+        None
+    }
+
+    pub fn find_tesseract_vietnamese(cache_dir: Option<&PathBuf>) -> Option<(PathBuf, PathBuf)> {
+        let app_data_dir = resolve_app_data_dir(cache_dir);
+        let exe = find_tesseract_exe(app_data_dir.as_ref())?;
+        let tessdata = find_vietnamese_tessdata(app_data_dir.as_ref(), &exe)?;
+        Some((exe, tessdata))
+    }
+
+    fn cached_winrt_languages() -> Vec<String> {
+        let slot = WINRT_LANGS_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = slot.lock() {
+            if let Some(langs) = guard.as_ref() {
+                return langs.clone();
+            }
+        }
+        let fresh = list_available_languages();
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(fresh.clone());
+        }
+        fresh
+    }
+
+    fn merge_available_langs(mut base: Vec<String>, has_vi: bool) -> Vec<String> {
+        if has_vi
+            && !base
+                .iter()
+                .any(|l| l.to_ascii_lowercase().starts_with("vi"))
+        {
+            base.insert(0, "vi-VN".to_string());
+        }
+        base
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_single_tesseract_pass(
+        exe: &Path,
+        tessdata_dir: &Path,
+        img: &CapturedImage,
+        lang_arg: &str,
+        psm: &str,
+        run_id: &str,
+        registry: &Arc<OcrRunRegistry>,
+        child_slot: &Arc<Mutex<Option<Child>>>,
+    ) -> Result<Vec<RawLine>, String> {
+        let ppm_bytes = encode_ppm_p6(img);
+        let tessdata_str = tessdata_dir.to_string_lossy().into_owned();
+
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "stdin",
+            "stdout",
+            "--tessdata-dir",
+            &tessdata_str,
+            "--dpi",
+            "300",
+            "--psm",
+            psm,
+            "-l",
+            lang_arg,
+            "-c",
+            "tessedit_create_tsv=1",
+            "-c",
+            "tessedit_create_txt=0",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("Không thể khởi chạy Tesseract OCR tiếng Việt: {err}"))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Không thể mở stdin Tesseract OCR.".to_string())?;
+        if let Ok(mut slot) = child_slot.lock() {
+            *slot = Some(child);
+        }
+        if !registry.attach_child(run_id, Arc::clone(child_slot)) {
+            return Err("CANCELLED".to_string());
+        }
+
+        let writer_handle = std::thread::spawn(move || {
+            let _ = stdin.write_all(&ppm_bytes);
+            let _ = stdin.flush();
+            drop(stdin);
+        });
+
+        let output = {
+            let maybe_child = child_slot.lock().ok().and_then(|mut s| s.take());
+            registry.detach_child(run_id);
+            let Some(c) = maybe_child else {
+                let _ = writer_handle.join();
+                return Err("CANCELLED".to_string());
+            };
+            let res = c
+                .wait_with_output()
+                .map_err(|err| format!("Lỗi chờ Tesseract OCR hoàn tất: {err}"));
+            let _ = writer_handle.join();
+            res?
+        };
+
+        if registry.is_cancelled(run_id) {
+            return Err("CANCELLED".to_string());
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!("Tesseract OCR tiếng Việt thất bại: {stderr}"));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_tesseract_tsv(&stdout))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_tesseract_strips_win<F>(
+        exe: &Path,
+        tessdata_dir: &Path,
+        crop: &CapturedImage,
+        planned_strips: Vec<PlannedStrip>,
+        run_id: &str,
+        registry: &Arc<OcrRunRegistry>,
+        child_slot: &Arc<Mutex<Option<Child>>>,
+        mut on_strip_done: F,
+    ) -> Result<super::StripBatchOutput, String>
+    where
+        F: FnMut(usize, usize, &[String], &str),
+    {
+        let has_eng = tessdata_dir.join("eng.traineddata").is_file();
+        let lang_arg = if has_eng { "vie+eng" } else { "vie" };
+        let total_strips = planned_strips.len();
+        let mut results: Vec<(PlannedStrip, Vec<RawLine>)> = Vec::with_capacity(total_strips);
+
+        for strip in planned_strips {
+            if registry.is_cancelled(run_id) {
+                return Err("CANCELLED".to_string());
+            }
+            let raw_strip = crop.crop_rows(strip.src_y_start, strip.src_y_end)?;
+            let (avg_lum, edge_bg) = sample_luminance_and_edge(&raw_strip);
+            let scaled = scale_and_pad_bgra(&raw_strip, strip.scale, strip.pad, edge_bg);
+            let prep = if strip.scale > 1.05 {
+                sharpen_bgra_for_ocr(&scaled, 0.45)
+            } else {
+                scaled
+            };
+            let is_dark = avg_lum < 140.0;
+            let primary_alt;
+            let primary_img = if is_dark {
+                primary_alt = to_high_contrast_bgra(&prep, true);
+                &primary_alt
+            } else {
+                &prep
+            };
+
+            let mut lines = run_single_tesseract_pass(
+                exe,
+                tessdata_dir,
+                primary_img,
+                lang_arg,
+                "6",
+                run_id,
+                registry,
+                child_slot,
+            )?;
+
+            if lines.is_empty() && !registry.is_cancelled(run_id) {
+                let fallback_img = if is_dark {
+                    prep.clone()
+                } else {
+                    to_high_contrast_bgra(&prep, false)
+                };
+                if let Ok(alt) = run_single_tesseract_pass(
+                    exe,
+                    tessdata_dir,
+                    &fallback_img,
+                    lang_arg,
+                    if raw_strip.height < 80 { "7" } else { "6" },
+                    run_id,
+                    registry,
+                    child_slot,
+                ) {
+                    if !alt.is_empty() {
+                        lines = alt;
+                    }
+                }
+            }
+
+            let partial: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+            on_strip_done(strip.index + 1, total_strips, &partial, "vi-VN");
+            results.push((strip, lines));
+        }
+
+        let available = merge_available_langs(cached_winrt_languages(), true);
+        Ok((available, results, "vi-VN".to_string()))
     }
 
     fn ensure_worker_script_file(cache_dir: Option<&PathBuf>) -> Result<PathBuf, String> {
@@ -2346,7 +2741,13 @@ try {
             return Err("CANCELLED".to_string());
         }
 
-        let available_langs = worker.available_languages.clone();
+        let available_langs = merge_available_langs(
+            worker.available_languages.clone(),
+            find_tesseract_vietnamese(cache_dir).is_some(),
+        );
+        if let Ok(mut cached) = WINRT_LANGS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+            *cached = Some(worker.available_languages.clone());
+        }
         if available_langs.is_empty() {
             registry.detach_child(run_id);
             worker.shutdown();
@@ -2378,7 +2779,12 @@ try {
                 }
             };
             let (avg_lum, edge_bg) = sample_luminance_and_edge(&raw_strip);
-            let prep = scale_and_pad_bgra(&raw_strip, strip.scale, strip.pad, edge_bg);
+            let scaled = scale_and_pad_bgra(&raw_strip, strip.scale, strip.pad, edge_bg);
+            let prep = if strip.scale > 1.05 {
+                sharpen_bgra_for_ocr(&scaled, 0.45)
+            } else {
+                scaled
+            };
             let is_dark = avg_lum < 140.0;
 
             let primary_alt;
@@ -2466,6 +2872,167 @@ try {
         }
 
         Ok((available_langs, results, chosen_lang))
+    }
+
+    pub fn list_available_languages() -> Vec<String> {
+        let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
+@([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages) | ForEach-Object { [string]$_.LanguageTag }
+"#;
+        let Ok(out) = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+
+    fn download_file_curl(url: &str, dest: &Path) -> Result<(), String> {
+        let dest_str = dest.to_string_lossy().into_owned();
+        let out = Command::new("curl.exe")
+            .args(["-fsSL", "--retry", "2", "-o", &dest_str, url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|err| format!("Không thể chạy curl.exe để tải dữ liệu OCR: {err}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("Tải tệp thất bại từ {url}: {stderr}"));
+        }
+        Ok(())
+    }
+
+    pub fn install_vietnamese_tesseract(app_data_dir: Option<&PathBuf>) -> Result<Vec<String>, String> {
+        let resolved_data_dir = app_data_dir
+            .cloned()
+            .or_else(|| resolve_app_data_dir(None))
+            .ok_or_else(|| "Không xác định được thư mục dữ liệu ứng dụng.".to_string())?;
+
+        let tessdata_dir = resolved_data_dir.join("ocr").join("tessdata");
+        fs::create_dir_all(&tessdata_dir)
+            .map_err(|err| format!("Không thể tạo thư mục tessdata: {err}"))?;
+
+        if find_tesseract_exe(Some(&resolved_data_dir)).is_none() {
+            let install_dir = std::env::var_os("LOCALAPPDATA")
+                .map(|l| PathBuf::from(l).join("Programs").join("Tesseract-OCR"))
+                .unwrap_or_else(|| resolved_data_dir.join("ocr").join("tesseract"));
+            let override_arg = format!("/CURRENTUSER /S /D={}", install_dir.display());
+            let out = Command::new("winget")
+                .args([
+                    "install",
+                    "--id",
+                    "UB-Mannheim.TesseractOCR",
+                    "--exact",
+                    "--silent",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                    "--override",
+                    &override_arg,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|err| {
+                    format!(
+                        "Không thể chạy winget để cài Tesseract OCR ({err}). Bạn có thể tải thủ công từ UB-Mannheim Tesseract."
+                    )
+                })?;
+
+            if !out.status.success() && find_tesseract_exe(Some(&resolved_data_dir)).is_none() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                return Err(format!(
+                    "Cài đặt Tesseract OCR tiếng Việt qua winget chưa thành công: {detail}"
+                ));
+            }
+        }
+
+        let vie_dest = tessdata_dir.join("vie.traineddata");
+        if !vie_dest.is_file()
+            && download_file_curl(
+                "https://github.com/tesseract-ocr/tessdata_best/raw/main/vie.traineddata",
+                &vie_dest,
+            )
+            .is_err()
+        {
+            download_file_curl(
+                "https://github.com/tesseract-ocr/tessdata_fast/raw/main/vie.traineddata",
+                &vie_dest,
+            )?;
+        }
+
+        let eng_dest = tessdata_dir.join("eng.traineddata");
+        if !eng_dest.is_file() {
+            let _ = download_file_curl(
+                "https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata",
+                &eng_dest,
+            );
+        }
+
+        if find_tesseract_exe(Some(&resolved_data_dir)).is_none() || !vie_dest.is_file() {
+            return Err(
+                "Chưa tìm thấy tesseract.exe hoặc vie.traineddata sau khi cài đặt.".to_string(),
+            );
+        }
+
+        shutdown_warm_worker();
+        Ok(merge_available_langs(list_available_languages(), true))
+    }
+
+    pub fn install_ocr_pack(
+        capability: &str,
+        display_tag: &str,
+        app_data_dir: Option<&PathBuf>,
+    ) -> Result<Vec<String>, String> {
+        if display_tag == "vi-VN" {
+            return install_vietnamese_tesseract(app_data_dir);
+        }
+
+        let ps_cmd = format!(
+            "$ErrorActionPreference='Stop'; \
+             $cap='{capability}'; \
+             $isAdmin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
+             if ($isAdmin) {{ \
+                 Add-WindowsCapability -Online -Name $cap | Out-Null; \
+             }} else {{ \
+                 $inner = \"try {{ Add-WindowsCapability -Online -Name '{capability}' | Out-Null; exit 0 }} catch {{ Write-Host `$_.Exception.Message -ForegroundColor Red; exit 1 }}\"; \
+                 $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-Command',$inner); \
+                 if (-not $p -or $p.ExitCode -ne 0) {{ throw ('Cài đặt gói OCR thất bại (ExitCode=' + ($p.ExitCode) + ').') }} \
+             }}"
+        );
+
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|err| {
+                format!("Không thể khởi chạy PowerShell cài gói OCR {display_tag}: {err}")
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("canceled by the user") || lower.contains("hủy") {
+                return Err("Bạn đã hủy hộp thoại cấp quyền Admin (UAC).".to_string());
+            }
+            return Err(format!(
+                "Không thể cài tự động gói OCR {display_tag} (cần kết nối mạng & Windows Update; trên Windows 10 LTSC cần nguồn ISO FoD qua DISM). Chi tiết: {stderr}"
+            ));
+        }
+
+        shutdown_warm_worker();
+        let has_vi = find_tesseract_vietnamese(None).is_some();
+        Ok(merge_available_langs(list_available_languages(), has_vi))
     }
 }
 
@@ -2672,7 +3239,20 @@ mod non_win_impl {
             let ppm_bytes = encode_ppm_p6(&prep);
 
             let mut cmd = Command::new("tesseract");
-            cmd.args(["stdin", "stdout", "--psm", "6", "-l", &mapped_lang, "tsv"])
+            cmd.args([
+                "stdin",
+                "stdout",
+                "--dpi",
+                "300",
+                "--psm",
+                "6",
+                "-l",
+                &mapped_lang,
+                "-c",
+                "tessedit_create_tsv=1",
+                "-c",
+                "tessedit_create_txt=0",
+            ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -2756,6 +3336,39 @@ pub fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
     win_impl::virtual_screen_bounds()
 }
 
+/// Resolve a supported OCR language tag into a strict Windows Feature-on-Demand capability name.
+pub fn resolve_windows_ocr_capability(language_tag: &str) -> Result<(&'static str, &'static str), String> {
+    match language_tag.trim().to_ascii_lowercase().as_str() {
+        "vi" | "vi-vn" => Ok(("Language.OCR~~~vi-VN~0.0.1.0", "vi-VN")),
+        "zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" => {
+            Ok(("Language.OCR~~~zh-Hans~0.0.1.0", "zh-Hans-CN"))
+        }
+        "en" | "en-us" => Ok(("Language.OCR~~~en-US~0.0.1.0", "en-US")),
+        other => Err(format!(
+            "Gói ngôn ngữ OCR \"{other}\" không nằm trong danh sách cài tự động (hỗ trợ vi-VN, zh-Hans-CN, en-US)."
+        )),
+    }
+}
+
+/// Install a Windows OCR language pack (`vi-VN` via Tesseract OCR `vie`, `zh-Hans`/`en-US` via FoD).
+pub fn install_windows_ocr_pack(
+    language_tag: &str,
+    app_data_dir: Option<&PathBuf>,
+) -> Result<Vec<String>, String> {
+    let (capability, display_tag) = resolve_windows_ocr_capability(language_tag)?;
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::install_ocr_pack(capability, display_tag, app_data_dir)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (capability, app_data_dir);
+        Err(format!(
+            "Trên Linux hãy cài gói Tesseract tương ứng (ví dụ: `sudo apt install tesseract-ocr-vie tesseract-ocr-chi-sim`) cho {display_tag}."
+        ))
+    }
+}
+
 /// Gracefully shut down any cached warm OCR worker on application exit.
 pub fn shutdown_warm_worker() {
     #[cfg(target_os = "windows")]
@@ -2823,27 +3436,106 @@ where
     let run_result: Result<StripBatchOutput, String> = {
         #[cfg(target_os = "windows")]
         {
-            win_impl::spawn_and_run_worker(
-                cache_dir,
-                &crop,
-                |max_dim| compute_scale_and_strips(&crop, max_dim),
-                lang,
-                &run_id,
-                &registry,
-                |done, total, partial, strip_lang| {
-                    let pct = strip_progress_percent(done, total);
-                    emit_progress(OcrProgressEvent {
-                        run_id: run_id.clone(),
-                        phase: OcrProgressPhase::Recognizing,
-                        current_strip: done,
-                        total_strips: total,
-                        percent: pct,
-                        message: format!("Đang nhận diện dải {done}/{total}..."),
-                        partial_lines: partial.to_vec(),
-                        language: Some(strip_lang.to_string()),
-                    });
-                },
-            )
+            let lower_lang = lang.to_ascii_lowercase();
+            let wants_vietnamese = lower_lang == "auto"
+                || lower_lang.starts_with("vi")
+                || lower_lang == "vie";
+            if wants_vietnamese {
+                if let Some((tess_exe, tessdata_dir)) = win_impl::find_tesseract_vietnamese(cache_dir) {
+                    let (_scale, planned) = compute_scale_and_strips(&crop, 3600);
+                    let tess_res = win_impl::run_tesseract_strips_win(
+                        &tess_exe,
+                        &tessdata_dir,
+                        &crop,
+                        planned,
+                        &run_id,
+                        &registry,
+                        &child_slot,
+                        |done, total, partial, strip_lang| {
+                            let pct = strip_progress_percent(done, total);
+                            emit_progress(OcrProgressEvent {
+                                run_id: run_id.clone(),
+                                phase: OcrProgressPhase::Recognizing,
+                                current_strip: done,
+                                total_strips: total,
+                                percent: pct,
+                                message: format!("Đang nhận diện nội dung dải {done}/{total}..."),
+                                partial_lines: partial.to_vec(),
+                                language: Some(strip_lang.to_string()),
+                            });
+                        },
+                    );
+                    let tess_empty = match &tess_res {
+                        Ok((_, outputs, _)) => outputs.iter().all(|(_, lines)| lines.is_empty()),
+                        Err(_) => false,
+                    };
+                    if tess_empty && !registry.is_cancelled(&run_id) {
+                        // Automatic fallback to native Windows OCR (e.g. CJK / stylized fonts)
+                        match win_impl::spawn_and_run_worker(
+                            cache_dir,
+                            &crop,
+                            |max_dim| compute_scale_and_strips(&crop, max_dim),
+                            "auto",
+                            &run_id,
+                            &registry,
+                            |_, _, _, _| {},
+                        ) {
+                            Ok(win_res)
+                                if win_res.1.iter().any(|(_, lines)| !lines.is_empty()) =>
+                            {
+                                Ok(win_res)
+                            }
+                            _ => tess_res,
+                        }
+                    } else {
+                        tess_res
+                    }
+                } else {
+                    win_impl::spawn_and_run_worker(
+                        cache_dir,
+                        &crop,
+                        |max_dim| compute_scale_and_strips(&crop, max_dim),
+                        lang,
+                        &run_id,
+                        &registry,
+                        |done, total, partial, strip_lang| {
+                            let pct = strip_progress_percent(done, total);
+                            emit_progress(OcrProgressEvent {
+                                run_id: run_id.clone(),
+                                phase: OcrProgressPhase::Recognizing,
+                                current_strip: done,
+                                total_strips: total,
+                                percent: pct,
+                                message: format!("Đang nhận diện dải {done}/{total}..."),
+                                partial_lines: partial.to_vec(),
+                                language: Some(strip_lang.to_string()),
+                            });
+                        },
+                    )
+                }
+            } else {
+                win_impl::spawn_and_run_worker(
+                    cache_dir,
+                    &crop,
+                    |max_dim| compute_scale_and_strips(&crop, max_dim),
+                    lang,
+                    &run_id,
+                    &registry,
+                    |done, total, partial, strip_lang| {
+                        let pct = strip_progress_percent(done, total);
+                        emit_progress(OcrProgressEvent {
+                            run_id: run_id.clone(),
+                            phase: OcrProgressPhase::Recognizing,
+                            current_strip: done,
+                            total_strips: total,
+                            percent: pct,
+                            message: format!("Đang nhận diện dải {done}/{total}..."),
+                            partial_lines: partial.to_vec(),
+                            language: Some(strip_lang.to_string()),
+                        });
+                    },
+                )
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -3349,5 +4041,145 @@ mod tests {
         assert!(!is_worker_expired(t0, t0 + Duration::from_secs(59), WARM_WORKER_TTL));
         assert!(is_worker_expired(t0, t0 + Duration::from_secs(60), WARM_WORKER_TTL));
         assert!(is_worker_expired(t0, t0 + Duration::from_secs(90), WARM_WORKER_TTL));
+    }
+
+    #[test]
+    fn sharpen_and_ocr_capability_mapping_work() {
+        let mut img = make_solid_image(5, 5, [220, 220, 220, 255]);
+        let center = (2 * 5 + 2) * 4;
+        img.pixels[center..center + 4].copy_from_slice(&[60, 60, 60, 255]);
+        let sharp = sharpen_bgra_for_ocr(&img, 0.5);
+        assert!(
+            sharp.pixels[center] < 60,
+            "dark diacritic center should become crisper (darker) after sharpening"
+        );
+
+        assert_eq!(
+            resolve_windows_ocr_capability("vi-VN").expect("vi-VN supported"),
+            ("Language.OCR~~~vi-VN~0.0.1.0", "vi-VN")
+        );
+        assert_eq!(
+            resolve_windows_ocr_capability("zh-Hans-CN").expect("zh-Hans-CN supported"),
+            ("Language.OCR~~~zh-Hans~0.0.1.0", "zh-Hans-CN")
+        );
+        assert!(resolve_windows_ocr_capability("bad;calc.exe").is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_ocr_worker_accepts_bgra_buffer_and_reuses_warm_worker() {
+        let mut img = make_solid_image(160, 48, [255, 255, 255, 255]);
+        draw_text_band(&mut img, 14, 34, [15, 15, 15, 255]);
+        let transform = ViewportTransform {
+            origin_x: 0,
+            origin_y: 0,
+            scale_factor: 1.0,
+            region_phys_x: 0,
+            region_phys_y: 0,
+        };
+        let registry = Arc::new(OcrRunRegistry::default());
+
+        for (run_idx, test_lang) in ["auto", "en-US", "en-US"].iter().enumerate() {
+            let res = run_ocr_with_progress(
+                img.clone(),
+                transform,
+                Some(test_lang),
+                format!("win_worker_test_{run_idx}"),
+                None,
+                Arc::clone(&registry),
+                |_| {},
+            );
+            match res {
+                Ok(out) => {
+                    assert!(out.strip_count >= 1, "expected at least one OCR strip");
+                    assert!(!out.available_languages.is_empty());
+                }
+                Err(err) => {
+                    assert!(
+                        !err.contains("CreateCopyFromBuffer"),
+                        "SoftwareBitmap::CreateCopyFromBuffer overload regression: {err}"
+                    );
+                    assert!(
+                        err.contains("Chưa có gói ngôn ngữ OCR"),
+                        "unexpected Windows OCR worker failure: {err}"
+                    );
+                }
+            }
+        }
+
+        shutdown_warm_worker();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_auto_ocr_reads_real_vietnamese_light_and_dark_mode() {
+        if win_impl::find_tesseract_vietnamese(None).is_none() {
+            return;
+        }
+        // Render real Vietnamese text on both Light Mode and Dark Mode into raw BGRA bytes
+        let render_bgra = |dark: bool| -> CapturedImage {
+            let bg = if dark { "#141727" } else { "#FFFFFF" };
+            let fg = if dark { "#E8ECF5" } else { "#111827" };
+            let script = format!(
+                "Add-Type -AssemblyName System.Drawing; \
+                 $w=460; $h=64; \
+                 $bmp=New-Object System.Drawing.Bitmap($w,$h,[System.Drawing.Imaging.PixelFormat]::Format32bppArgb); \
+                 $g=[System.Drawing.Graphics]::FromImage($bmp); \
+                 $g.Clear([System.Drawing.ColorTranslator]::FromHtml('{bg}')); \
+                 $g.TextRenderingHint=[System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit; \
+                 $font=New-Object System.Drawing.Font('Segoe UI',14,[System.Drawing.FontStyle]::Regular); \
+                 $brush=New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('{fg}')); \
+                 $g.DrawString('Kết quả kiểm tra & đóng gói 812345678901',$font,$brush,10,18); \
+                 $g.Dispose(); $font.Dispose(); $brush.Dispose(); \
+                 $rect=New-Object System.Drawing.Rectangle(0,0,$w,$h); \
+                 $bd=$bmp.LockBits($rect,[System.Drawing.Imaging.ImageLockMode]::ReadOnly,[System.Drawing.Imaging.PixelFormat]::Format32bppArgb); \
+                 $bytes=New-Object byte[] ($w*$h*4); \
+                 [System.Runtime.InteropServices.Marshal]::Copy($bd.Scan0,$bytes,0,$bytes.Length); \
+                 $bmp.UnlockBits($bd); $bmp.Dispose(); \
+                 [Console]::OpenStandardOutput().Write($bytes,0,$bytes.Length)"
+            );
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .expect("powershell render should run");
+            assert!(out.status.success(), "render failed");
+            assert_eq!(out.stdout.len(), 460 * 64 * 4);
+            CapturedImage {
+                width: 460,
+                height: 64,
+                origin_x: 0,
+                origin_y: 0,
+                pixels: out.stdout,
+            }
+        };
+
+        let registry = Arc::new(OcrRunRegistry::default());
+        let transform = ViewportTransform {
+            origin_x: 0,
+            origin_y: 0,
+            scale_factor: 1.0,
+            region_phys_x: 0,
+            region_phys_y: 0,
+        };
+
+        for (label, dark) in [("light", false), ("dark", true)] {
+            let img = render_bgra(dark);
+            let res = run_ocr_with_progress(
+                img,
+                transform,
+                Some("auto"),
+                format!("vi_real_{label}"),
+                None,
+                Arc::clone(&registry),
+                |_| {},
+            )
+            .expect("Vietnamese OCR should succeed");
+            assert!(
+                res.text.contains("Kết quả") && res.text.contains("đóng gói") && res.text.contains("812345678901"),
+                "[{label}] Expected accurate Vietnamese + 12-digit OCR, got: {:?}",
+                res.text
+            );
+            assert!(!res.words.is_empty(), "[{label}] Expected word bounding boxes");
+        }
     }
 }

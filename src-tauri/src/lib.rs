@@ -86,14 +86,85 @@ fn set_click_through(window: WebviewWindow, ignore: bool) -> Result<(), String> 
     set_window_click_through(&window, ignore)
 }
 
-/// Immediately disable click-through and focus the overlay so screen text snipping
-/// captures mouse drag and Escape even when triggered globally while another app is focused
-/// or when the Macro panel is hidden.
+/// Resolve physical bounds `(x, y, width, height, scale_factor)` for the monitor under the cursor,
+/// falling back to the window's current or primary monitor. Used when snipping while minimized.
+fn resolve_target_monitor_rect(window: &WebviewWindow) -> Option<(i32, i32, i32, i32, f64)> {
+    if let (Ok(cursor), Ok(monitors)) = (window.cursor_position(), window.available_monitors()) {
+        for m in monitors {
+            let pos = m.position();
+            let size = m.size();
+            let left = pos.x as f64;
+            let top = pos.y as f64;
+            let right = left + size.width as f64;
+            let bottom = top + size.height as f64;
+            if cursor.x >= left && cursor.x < right && cursor.y >= top && cursor.y < bottom {
+                let scale = m.scale_factor();
+                return Some((
+                    pos.x,
+                    pos.y,
+                    (size.width as i32).max(4),
+                    (size.height as i32).max(4),
+                    if scale > 0.0 { scale } else { 1.0 },
+                ));
+            }
+        }
+    }
+    let fallback = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    fallback.map(|m| {
+        let pos = m.position();
+        let size = m.size();
+        let scale = m.scale_factor();
+        (
+            pos.x,
+            pos.y,
+            (size.width as i32).max(4),
+            (size.height as i32).max(4),
+            if scale > 0.0 { scale } else { 1.0 },
+        )
+    })
+}
+
+/// Immediately unminimize/show/maximize if needed, disable click-through, and focus the overlay
+/// so screen text snipping captures mouse drag and Escape even when triggered globally while
+/// minimized to taskbar, while another app is focused, or when the Macro panel is hidden.
 #[tauri::command]
-fn begin_text_snip(window: WebviewWindow) -> Result<(), String> {
+fn begin_text_snip(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    let was_minimized = window.is_minimized().unwrap_or(false);
+    if was_minimized {
+        let _ = window.unminimize();
+    }
+    if !window.is_visible().unwrap_or(true) {
+        let _ = window.show();
+    }
+    if was_minimized {
+        if let Some((ox, oy)) = state.ocr_snapshot.origin() {
+            let _ = window.set_position(tauri::PhysicalPosition::new(ox, oy));
+        }
+    }
+    let is_small = window
+        .inner_size()
+        .map(|s| s.width < 200 || s.height < 200)
+        .unwrap_or(false);
+    if was_minimized || is_small || !window.is_maximized().unwrap_or(true) {
+        let _ = window.maximize();
+    }
+    let _ = window.set_always_on_top(true);
     set_window_click_through(&window, false)?;
     let _ = window.set_focus();
     Ok(())
+}
+
+/// Minimize the main overlay window cleanly to the taskbar (global shortcuts remain active).
+#[tauri::command]
+fn minimize_main_window(window: WebviewWindow) -> Result<(), String> {
+    let _ = set_window_click_through(&window, true);
+    window
+        .minimize()
+        .map_err(|err| format!("Không thể thu nhỏ cửa sổ: {err}"))
 }
 
 /// Return cursor coordinates in logical pixels relative to the overlay viewport.
@@ -701,29 +772,52 @@ fn stop_playback(
 }
 
 /// Freeze the current overlay monitor pixels into RAM for Spotlight, Annotation, OCR, and Pin.
+/// When triggered while minimized or hidden, captures the active monitor cleanly BEFORE unminimizing.
 #[tauri::command]
 async fn begin_ocr_snapshot(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<ocr::OcrSnapshotMeta, String> {
-    let origin = window
-        .inner_position()
-        .or_else(|_| window.outer_position())
-        .map_err(|err| format!("Failed to read window position: {err}"))?;
-    let size = window
-        .inner_size()
-        .or_else(|_| window.outer_size())
-        .map_err(|err| format!("Failed to read window size: {err}"))?;
-    let scale = window
-        .scale_factor()
-        .map_err(|err| format!("Failed to read window scale factor: {err}"))?;
-    let safe_scale = if scale > 0.0 { scale } else { 1.0 };
+    let is_minimized = window.is_minimized().unwrap_or(false);
+    let is_visible = window.is_visible().unwrap_or(true);
+    let raw_origin = window.inner_position().or_else(|_| window.outer_position()).ok();
+    let raw_size = window.inner_size().or_else(|_| window.outer_size()).ok();
+    let raw_scale = window.scale_factor().unwrap_or(1.0);
 
-    let phys_x = origin.x;
-    let phys_y = origin.y;
-    let phys_w = (size.width as i32).max(4);
-    let phys_h = (size.height as i32).max(4);
+    let offscreen_or_tiny = match (raw_origin, raw_size) {
+        (Some(o), Some(s)) => {
+            o.x <= -10_000 || o.y <= -10_000 || s.width < 200 || s.height < 200
+        }
+        _ => true,
+    };
+
+    let (phys_x, phys_y, phys_w, phys_h, safe_scale) = if is_minimized || !is_visible || offscreen_or_tiny {
+        if let Some(bounds) = resolve_target_monitor_rect(&window) {
+            bounds
+        } else {
+            #[cfg(target_os = "windows")]
+            {
+                let (vx, vy, vw, vh) = ocr::virtual_screen_bounds();
+                (vx, vy, vw.max(4), vh.max(4), if raw_scale > 0.0 { raw_scale } else { 1.0 })
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                return Err("Không thể xác định kích thước màn hình khi cửa sổ đang thu nhỏ.".to_string());
+            }
+        }
+    } else {
+        let origin = raw_origin.ok_or_else(|| "Failed to read window position".to_string())?;
+        let size = raw_size.ok_or_else(|| "Failed to read window size".to_string())?;
+        (
+            origin.x,
+            origin.y,
+            (size.width as i32).max(4),
+            (size.height as i32).max(4),
+            if raw_scale > 0.0 { raw_scale } else { 1.0 },
+        )
+    };
+
     let snapshot_cache = Arc::clone(&state.ocr_snapshot);
 
     let captured = tauri::async_runtime::spawn_blocking(move || {
@@ -735,10 +829,13 @@ async fn begin_ocr_snapshot(
     let width = captured.width;
     let height = captured.height;
     let snapshot_id = snapshot_cache.store(captured);
+    let was_minimized = is_minimized || !is_visible;
     logger::append_log(
         &app,
         "INFO",
-        &format!("OCR snapshot captured in RAM ({width}x{height}, id={snapshot_id})"),
+        &format!(
+            "OCR snapshot captured in RAM ({width}x{height} @ {phys_x},{phys_y}, minimized={was_minimized}, id={snapshot_id})"
+        ),
     );
 
     Ok(ocr::OcrSnapshotMeta {
@@ -750,7 +847,43 @@ async fn begin_ocr_snapshot(
         scale_factor: safe_scale,
         logical_width: (width as f64) / safe_scale,
         logical_height: (height as f64) / safe_scale,
+        was_minimized,
     })
+}
+
+/// Install a missing Windows OCR language pack (e.g. `vi-VN`) and refresh available recognizers.
+#[tauri::command]
+async fn install_windows_ocr_pack(
+    app: AppHandle,
+    language_tag: String,
+) -> Result<Vec<String>, String> {
+    logger::append_log(
+        &app,
+        "INFO",
+        &format!("User requested Windows OCR pack install for {language_tag}"),
+    );
+    let tag_clone = language_tag.clone();
+    let data_dir = app.path().app_data_dir().ok();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        ocr::install_windows_ocr_pack(&tag_clone, data_dir.as_ref())
+    })
+    .await
+    .map_err(|err| format!("Tác vụ cài gói OCR thất bại: {err}"))?;
+
+    match &result {
+        Ok(langs) => logger::append_log(
+            &app,
+            "INFO",
+            &format!("Installed Windows OCR pack {language_tag}; available={langs:?}"),
+        ),
+        Err(err) => logger::append_log(
+            &app,
+            "ERROR",
+            &format!("Failed to install Windows OCR pack {language_tag}: {err}"),
+        ),
+    }
+
+    result
 }
 
 /// Stream the frozen RAM snapshot as binary 24-bit BMP (zero temp disk files, zero base64 bloat).
@@ -1122,7 +1255,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_click_through,
             begin_text_snip,
+            minimize_main_window,
             begin_ocr_snapshot,
+            install_windows_ocr_pack,
             get_ocr_snapshot_bytes,
             clear_ocr_snapshot,
             cancel_ocr_run,

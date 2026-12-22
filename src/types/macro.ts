@@ -166,6 +166,7 @@ export interface OcrSnapshotMeta {
   scaleFactor: number;
   logicalWidth: number;
   logicalHeight: number;
+  wasMinimized?: boolean;
 }
 
 export interface OcrSnapshotData {

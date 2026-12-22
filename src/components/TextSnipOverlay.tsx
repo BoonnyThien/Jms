@@ -386,9 +386,7 @@ export function TextSnipOverlay({
 
 interface TextSnipResultCardProps {
   initialText: string;
-  language: string;
   availableLanguages: string[];
-  selectedLanguage: string;
   words?: OcrWordBox[];
   rect: SnipRect;
   snapshotUrl?: string | null;
@@ -397,13 +395,13 @@ interface TextSnipResultCardProps {
   warnings?: string[];
   stripCount?: number;
   elapsedMs?: number;
-  isRescanning?: boolean;
   anchor: Point2D;
   autoCopied: boolean;
   isPlaybackRunning?: boolean;
   onCopy: (text: string) => Promise<void>;
-  onChangeLanguage: (language: string) => void;
   onAppendCodesToList1: (codes: string[], dedupe?: boolean) => void;
+  onInstallOcrPack?: (languageTag: string) => Promise<void>;
+  installingOcrPack?: string | null;
   onPinResult: (payload: {
     imageDataUrl: string | null;
     pngBytes?: Uint8Array | null;
@@ -423,9 +421,7 @@ export const TextSnipResultCard = forwardRef<HTMLDivElement, TextSnipResultCardP
   function TextSnipResultCard(
     {
       initialText,
-      language,
       availableLanguages,
-      selectedLanguage,
       words = [],
       rect,
       snapshotUrl = null,
@@ -434,13 +430,13 @@ export const TextSnipResultCard = forwardRef<HTMLDivElement, TextSnipResultCardP
       warnings = [],
       stripCount,
       elapsedMs,
-      isRescanning = false,
       anchor,
       autoCopied,
       isPlaybackRunning = false,
       onCopy,
-      onChangeLanguage,
       onAppendCodesToList1,
+      onInstallOcrPack,
+      installingOcrPack = null,
       onPinResult,
       onSnipAgain,
       onDraggingChange,
@@ -553,10 +549,13 @@ export const TextSnipResultCard = forwardRef<HTMLDivElement, TextSnipResultCardP
       });
     };
 
+    const missingVietnamese = missingRecommendedPacks.includes('vi-VN');
     const hasLtscWarning =
-      engineStatus === 'partial_packs' ||
       engineStatus === 'no_packs' ||
-      warnings.length > 0;
+      missingVietnamese ||
+      (engineStatus === 'partial_packs' &&
+        missingRecommendedPacks.length > 0 &&
+        !availableLanguages.some((l) => l.toLowerCase().startsWith('vi')));
 
     return (
       <>
@@ -598,23 +597,6 @@ export const TextSnipResultCard = forwardRef<HTMLDivElement, TextSnipResultCardP
               <span className="text-xs font-bold text-slate-100 truncate">
                 Kết quả OCR
               </span>
-              {availableLanguages.length > 0 && (
-                <select
-                  value={selectedLanguage}
-                  disabled={isRescanning}
-                  onMouseDown={(event) => event.stopPropagation()}
-                  onChange={(event) => onChangeLanguage(event.target.value)}
-                  className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800/95 text-sky-100 border border-slate-600/50 font-mono outline-none cursor-pointer"
-                  title="Đổi ngôn ngữ OCR và quét lại vùng vừa chọn"
-                >
-                  <option value="auto">Auto ({language || 'OCR'})</option>
-                  {availableLanguages.map((lang) => (
-                    <option key={lang} value={lang}>
-                      {lang}
-                    </option>
-                  ))}
-                </select>
-              )}
               {copiedBadge && (
                 <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 whitespace-nowrap">
                   ✓ {copiedBadge}
@@ -633,11 +615,11 @@ export const TextSnipResultCard = forwardRef<HTMLDivElement, TextSnipResultCardP
           </div>
 
           <div className="p-3 flex flex-col gap-2">
-            {/* Windows 10 LTSC missing pack non-blocking warning */}
+            {/* Windows missing OCR pack non-blocking warning + 1-click installer */}
             {hasLtscWarning && (
               <div
                 data-testid="ocr-ltsc-warning"
-                className="rounded-lg bg-amber-500/15 border border-amber-400/45 px-2.5 py-2 text-[10px] text-amber-100 leading-relaxed"
+                className="rounded-lg bg-amber-500/15 border border-amber-400/45 px-2.5 py-2 text-[10px] text-amber-100 leading-relaxed flex flex-col gap-1.5"
               >
                 <div className="font-semibold text-amber-200">
                   ⚠ Thiếu gói ngôn ngữ OCR
@@ -646,9 +628,37 @@ export const TextSnipResultCard = forwardRef<HTMLDivElement, TextSnipResultCardP
                     : ''}
                 </div>
                 <div>
-                  {warnings[0] ||
-                    'Trên Windows 10 LTSC hãy cài thêm Feature on Demand (vi-VN / zh-Hans). Mã 12 số vẫn quét ổn định bằng gói hiện có.'}
+                  {missingVietnamese
+                    ? 'Windows OCR mặc định không có gói Tiếng Việt — bấm nút bên dưới để tự động cài Tesseract OCR (nhận đủ dấu tiếng Việt, không cần quyền Admin) rồi app tự quét lại.'
+                    : warnings[0] ||
+                      'Trên Windows 10 LTSC hãy cài thêm Feature on Demand (vi-VN / zh-Hans). Mã 12 số vẫn quét ổn định bằng gói hiện có.'}
                 </div>
+                {onInstallOcrPack && missingRecommendedPacks.length > 0 && (
+                  <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                    {missingRecommendedPacks.map((pack) => {
+                      const isThisInstalling = installingOcrPack === pack;
+                      const label =
+                        pack === 'vi-VN'
+                          ? 'Tiếng Việt (vi-VN)'
+                          : pack === 'zh-Hans-CN'
+                            ? 'Tiếng Trung (zh-Hans)'
+                            : pack;
+                      return (
+                        <button
+                          key={pack}
+                          type="button"
+                          disabled={Boolean(installingOcrPack)}
+                          onClick={() => void onInstallOcrPack(pack)}
+                          className="ctrl-btn px-2 py-1 rounded-md text-[10px] font-semibold bg-amber-500/28 text-amber-50 border border-amber-300/55 hover:bg-amber-500/40 disabled:opacity-50 disabled:cursor-wait"
+                        >
+                          {isThisInstalling
+                            ? `⏳ Đang cài ${pack}...`
+                            : `⬇ Cài ${label}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 

@@ -333,6 +333,24 @@ export async function beginTextSnip(): Promise<void> {
   }
 }
 
+export async function minimizeMainWindow(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invoke('minimize_main_window');
+  } catch {
+    // Ignore transient window minimize errors
+  }
+}
+
+export async function installWindowsOcrPack(
+  languageTag: string,
+): Promise<string[]> {
+  if (!isTauri()) {
+    throw new Error('Chỉ hỗ trợ cài gói ngôn ngữ OCR trên ứng dụng Windows desktop.');
+  }
+  return invoke<string[]>('install_windows_ocr_pack', { languageTag });
+}
+
 export async function getCursorViewportPos(): Promise<ViewportPoint> {
   if (!isTauri()) return { x: 0, y: 0 };
   return invoke<ViewportPoint>('get_cursor_viewport_pos');

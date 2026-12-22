@@ -54,6 +54,7 @@ interface FloatingControlsProps {
   onStopPlayback: () => void;
   onStartTextSnip: () => void;
   onQuickReset: () => void;
+  onMinimizeWindow?: () => void;
 }
 
 const BUTTON_LABELS: Record<ToolbarButtonId, string> = {
@@ -105,6 +106,7 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
       onStopPlayback,
       onStartTextSnip,
       onQuickReset,
+      onMinimizeWindow,
     },
     forwardedRef,
   ) {
@@ -252,6 +254,21 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
           <span className="text-sm font-bold text-slate-100">
             {isRecording ? '●' : isPlaying ? '⏸' : '▶'}
           </span>
+          <button
+            type="button"
+            disabled={isRecording || isPlaying}
+            onMouseDown={(event) => event.stopPropagation()}
+            onMouseUp={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              onStartTextSnip();
+            }}
+            className="ctrl-btn absolute -bottom-1 -left-1 w-4 h-4 rounded-full bg-sky-500 text-[9px] text-white flex items-center justify-center shadow disabled:opacity-35"
+            title={`Cắt text (${hotkeysSummary.snipText || 'Ctrl+Shift+X'})`}
+            aria-label="Cắt text nhanh"
+          >
+            ✂
+          </button>
           <button
             type="button"
             onMouseDown={(event) => event.stopPropagation()}
@@ -629,6 +646,18 @@ export const FloatingControls = forwardRef<HTMLDivElement, FloatingControlsProps
           >
             ◉
           </button>
+
+          {onMinimizeWindow && (
+            <button
+              type="button"
+              onClick={onMinimizeWindow}
+              className="ctrl-btn px-2 py-1 rounded-full text-[11px] bg-slate-800/85 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-600/35"
+              title={`Thu nhỏ xuống Taskbar (vẫn cắt text bằng ${hotkeysSummary.snipText || 'Ctrl+Shift+X'})`}
+              aria-label="Thu nhỏ cửa sổ xuống thanh tác vụ"
+            >
+              —
+            </button>
+          )}
         </div>
 
         {/* Floating bar quick customization popover */}

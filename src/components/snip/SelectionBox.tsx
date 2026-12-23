@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SnipRect } from '../../types/macro';
 
 export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
@@ -24,6 +24,7 @@ interface SelectionBoxProps {
   rect: SnipRect;
   interactive: boolean;
   isAnnotating: boolean;
+  onLiveRectChange?: (next: SnipRect) => void;
   onChangeRect: (next: SnipRect) => void;
   onRunOcr: () => void;
   onToggleAnnotate: () => void;
@@ -44,9 +45,7 @@ interface DragState {
   origin: SnipRect;
 }
 
-function clampRect(rect: SnipRect): SnipRect {
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+function clampRect(rect: SnipRect, vw: number, vh: number): SnipRect {
   const width = Math.max(MIN_RECT_SIZE, Math.min(vw, rect.width));
   const height = Math.max(MIN_RECT_SIZE, Math.min(vh, rect.height));
   const x = Math.max(0, Math.min(vw - width, rect.x));
@@ -59,10 +58,73 @@ function clampRect(rect: SnipRect): SnipRect {
   };
 }
 
+function computeNextRect(
+  drag: DragState,
+  clientX: number,
+  clientY: number,
+  shiftKey: boolean,
+): SnipRect {
+  const dx = clientX - drag.startX;
+  const dy = clientY - drag.startY;
+  const o = drag.origin;
+  const vw = drag.vw;
+  const vh = drag.vh;
+
+  if (drag.mode === 'move') {
+    return clampRect(
+      {
+        x: o.x + dx,
+        y: o.y + dy,
+        width: o.width,
+        height: o.height,
+      },
+      vw,
+      vh,
+    );
+  }
+
+  let left = o.x;
+  let top = o.y;
+  let right = o.x + o.width;
+  let bottom = o.y + o.height;
+
+  if (drag.mode.includes('w')) {
+    left = Math.max(0, Math.min(right - MIN_RECT_SIZE, o.x + dx));
+  }
+  if (drag.mode.includes('e')) {
+    right = Math.min(vw, Math.max(left + MIN_RECT_SIZE, o.x + o.width + dx));
+  }
+  if (drag.mode.includes('n')) {
+    top = Math.max(0, Math.min(bottom - MIN_RECT_SIZE, o.y + dy));
+  }
+  if (drag.mode.includes('s')) {
+    bottom = Math.min(vh, Math.max(top + MIN_RECT_SIZE, o.y + o.height + dy));
+  }
+
+  const isCorner = drag.mode.length === 2;
+  if (shiftKey && isCorner) {
+    const w = right - left;
+    const h = bottom - top;
+    const side = Math.max(MIN_RECT_SIZE, Math.max(w, h));
+    if (drag.mode.includes('w')) left = Math.max(0, right - side);
+    else right = Math.min(vw, left + side);
+    if (drag.mode.includes('n')) top = Math.max(0, bottom - side);
+    else bottom = Math.min(vh, top + side);
+  }
+
+  return {
+    x: Math.round(left),
+    y: Math.round(top),
+    width: Math.round(Math.max(MIN_RECT_SIZE, right - left)),
+    height: Math.round(Math.max(MIN_RECT_SIZE, bottom - top)),
+  };
+}
+
 export function SelectionBox({
   rect,
   interactive,
   isAnnotating,
+  onLiveRectChange,
   onChangeRect,
   onRunOcr,
   onToggleAnnotate,
@@ -72,68 +134,45 @@ export function SelectionBox({
   onCancel,
   children,
 }: SelectionBoxProps) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const badgeRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragState | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const latestEventRef = useRef<{ clientX: number; clientY: number; shiftKey: boolean } | null>(null);
+  const lastBadgeTextRef = useRef<string>('');
+  const [isDragging, setIsDragging] = useState(false);
 
-  const applyDrag = useCallback(
-    (drag: DragState, clientX: number, clientY: number, shiftKey: boolean) => {
-      const dx = clientX - drag.startX;
-      const dy = clientY - drag.startY;
-      const o = drag.origin;
-      const vw = drag.vw;
-      const vh = drag.vh;
-
-      if (drag.mode === 'move') {
-        onChangeRect(
-          clampRect({
-            x: o.x + dx,
-            y: o.y + dy,
-            width: o.width,
-            height: o.height,
-          }),
-        );
-        return;
+  const applyRectDom = useCallback(
+    (next: SnipRect, vw: number, vh: number) => {
+      const box = boxRef.current;
+      if (box) {
+        box.style.transform = `translate3d(${next.x}px, ${next.y}px, 0)`;
+        box.style.width = `${next.width}px`;
+        box.style.height = `${next.height}px`;
       }
-
-      let left = o.x;
-      let top = o.y;
-      let right = o.x + o.width;
-      let bottom = o.y + o.height;
-
-      if (drag.mode.includes('w')) {
-        left = Math.max(0, Math.min(right - MIN_RECT_SIZE, o.x + dx));
+      const badge = badgeRef.current;
+      if (badge) {
+        const badgeLeft = Math.max(8, Math.min(vw - 120, next.x));
+        const badgeTop =
+          next.y > 30 ? next.y - 26 : Math.min(vh - 28, next.y + next.height + 6);
+        badge.style.transform = `translate3d(${badgeLeft}px, ${badgeTop}px, 0)`;
+        const label = `${Math.round(next.width)} × ${Math.round(next.height)} px`;
+        if (lastBadgeTextRef.current !== label) {
+          lastBadgeTextRef.current = label;
+          badge.textContent = label;
+        }
       }
-      if (drag.mode.includes('e')) {
-        right = Math.min(vw, Math.max(left + MIN_RECT_SIZE, o.x + o.width + dx));
-      }
-      if (drag.mode.includes('n')) {
-        top = Math.max(0, Math.min(bottom - MIN_RECT_SIZE, o.y + dy));
-      }
-      if (drag.mode.includes('s')) {
-        bottom = Math.min(vh, Math.max(top + MIN_RECT_SIZE, o.y + o.height + dy));
-      }
-
-      const isCorner = drag.mode.length === 2;
-      if (shiftKey && isCorner) {
-        const w = right - left;
-        const h = bottom - top;
-        const side = Math.max(MIN_RECT_SIZE, Math.max(w, h));
-        if (drag.mode.includes('w')) left = Math.max(0, right - side);
-        else right = Math.min(vw, left + side);
-        if (drag.mode.includes('n')) top = Math.max(0, bottom - side);
-        else bottom = Math.min(vh, top + side);
-      }
-
-      onChangeRect({
-        x: Math.round(left),
-        y: Math.round(top),
-        width: Math.round(Math.max(MIN_RECT_SIZE, right - left)),
-        height: Math.round(Math.max(MIN_RECT_SIZE, bottom - top)),
-      });
+      onLiveRectChange?.(next);
     },
-    [onChangeRect],
+    [onLiveRectChange],
   );
+
+  // Sync imperative DOM styles whenever rect is updated externally (e.g. Arrow keys nudge)
+  useLayoutEffect(() => {
+    if (!dragRef.current) {
+      applyRectDom(rect, window.innerWidth, window.innerHeight);
+    }
+  }, [rect, applyRectDom]);
 
   const handlePointerMove = useCallback(
     (event: PointerEvent) => {
@@ -150,12 +189,18 @@ export function SelectionBox({
           const active = dragRef.current;
           const latest = latestEventRef.current;
           if (active && latest) {
-            applyDrag(active, latest.clientX, latest.clientY, latest.shiftKey);
+            const next = computeNextRect(
+              active,
+              latest.clientX,
+              latest.clientY,
+              latest.shiftKey,
+            );
+            applyRectDom(next, active.vw, active.vh);
           }
         });
       }
     },
-    [applyDrag],
+    [applyRectDom],
   );
 
   const finishDrag = useCallback(
@@ -166,11 +211,14 @@ export function SelectionBox({
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
-      applyDrag(drag, event.clientX, event.clientY, event.shiftKey);
+      const finalRect = computeNextRect(drag, event.clientX, event.clientY, event.shiftKey);
+      applyRectDom(finalRect, drag.vw, drag.vh);
       latestEventRef.current = null;
       dragRef.current = null;
+      setIsDragging(false);
+      onChangeRect(finalRect);
     },
-    [applyDrag],
+    [applyRectDom, onChangeRect],
   );
 
   useEffect(() => {
@@ -209,8 +257,10 @@ export function SelectionBox({
       vh: window.innerHeight,
       origin: { ...rect },
     };
+    setIsDragging(true);
   };
 
+  const badgeLeft = Math.max(8, Math.min(window.innerWidth - 120, rect.x));
   const badgeTop =
     rect.y > 30 ? rect.y - 26 : Math.min(window.innerHeight - 28, rect.y + rect.height + 6);
 
@@ -235,16 +285,16 @@ export function SelectionBox({
 
   return (
     <>
-      {/* Main Spotlight border box */}
+      {/* Main Spotlight border box (GPU-positioned via translate3d) */}
       <div
+        ref={boxRef}
         data-testid="snip-selection-box"
         className={[
           'snip-selection-box',
           interactive && !isAnnotating ? 'pointer-events-auto cursor-move' : 'pointer-events-none',
         ].join(' ')}
         style={{
-          left: `${rect.x}px`,
-          top: `${rect.y}px`,
+          transform: `translate3d(${rect.x}px, ${rect.y}px, 0)`,
           width: `${rect.width}px`,
           height: `${rect.height}px`,
         }}
@@ -273,23 +323,26 @@ export function SelectionBox({
         ))}
       </div>
 
-      {/* Live W × H pixel badge */}
+      {/* Live W × H pixel badge (GPU-positioned via translate3d) */}
       <div
+        ref={badgeRef}
         data-testid="snip-size-badge"
-        className="fixed z-[100056] pointer-events-none px-2 py-0.5 rounded bg-[#0c0e18]/92 border border-sky-400/50 text-[10px] font-mono text-sky-100 shadow-lg"
+        className="snip-gpu-layer fixed top-0 left-0 z-[100056] pointer-events-none px-2 py-0.5 rounded bg-[#0c0e18]/90 border border-sky-400/50 text-[10px] font-mono text-sky-100"
         style={{
-          left: `${Math.max(8, Math.min(window.innerWidth - 120, rect.x))}px`,
-          top: `${badgeTop}px`,
+          transform: `translate3d(${badgeLeft}px, ${badgeTop}px, 0)`,
         }}
       >
         {Math.round(rect.width)} × {Math.round(rect.height)} px
       </div>
 
-      {/* Floating action toolbar anchored near selection */}
+      {/* Floating action toolbar anchored near selection (hidden + backdrop blur disabled while dragging) */}
       {interactive && (
         <div
           data-testid="snip-action-toolbar"
-          className="glass-card glass-card--popover fixed z-[100059] flex items-center gap-1 px-1.5 py-1 rounded-xl border border-sky-400/45 shadow-2xl select-none"
+          className={[
+            'glass-card glass-card--popover fixed z-[100059] flex items-center gap-1 px-1.5 py-1 rounded-xl border border-sky-400/45 shadow-2xl select-none',
+            isDragging ? 'glass-card--dragging opacity-0 pointer-events-none' : '',
+          ].join(' ')}
           style={{
             left: `${toolbarLeft}px`,
             top: `${toolbarTop}px`,

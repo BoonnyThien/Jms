@@ -173,6 +173,11 @@ export default function App() {
   const isBusy = isRunning || isPaused;
   const isCapturingKey = capturingKeysCount > 0;
   const isSnipping = isPreparingSnapshot || snipPhase !== 'idle';
+  const isInteractiveSnip =
+    snipPhase === 'selecting' ||
+    snipPhase === 'adjusting' ||
+    snipPhase === 'annotating';
+  const isCapturingSnip = snipPhase === 'capturing';
 
   const hotkeyConflicts = useMemo(
     () => detectHotkeyMacroConflicts(settings.hotkeys, steps),
@@ -412,11 +417,7 @@ export default function App() {
       };
     }
 
-    if (
-      snipPhase === 'selecting' ||
-      snipPhase === 'adjusting' ||
-      snipPhase === 'annotating'
-    ) {
+    if (isInteractiveSnip) {
       lastIgnoreRef.current = false;
       void beginTextSnip();
       return () => {
@@ -432,7 +433,7 @@ export default function App() {
         return;
       }
 
-      if (snipPhase === 'capturing') {
+      if (isCapturingSnip) {
         const banner = document.querySelector<HTMLElement>(
           '[data-testid="ocr-progress-banner"] button',
         );
@@ -520,7 +521,7 @@ export default function App() {
       const hovered = await syncHoverHitTest();
       if (cancelled) return;
       const nextDelay =
-        hovered || isDraggingRef.current || snipPhase === 'capturing'
+        hovered || isDraggingRef.current || isCapturingSnip
           ? 35
           : 110;
       timeoutId = window.setTimeout(() => void scheduleNext(), nextDelay);
@@ -538,7 +539,8 @@ export default function App() {
     isRunning,
     isPaused,
     isCapturingKey,
-    snipPhase,
+    isInteractiveSnip,
+    isCapturingSnip,
     snipResult,
     fallbackPins.length,
     layout.ghostMode,

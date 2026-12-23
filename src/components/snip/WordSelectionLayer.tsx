@@ -136,7 +136,7 @@ export function WordSelectionLayer({
           className="fixed inset-0 w-full h-full object-fill pointer-events-none"
         />
       )}
-      <div className="fixed inset-0 bg-[#070a12]/55 pointer-events-none" />
+      <div className="fixed inset-0 bg-[#070a12]/26 pointer-events-none" />
 
       {/* Bright crop frame */}
       <div

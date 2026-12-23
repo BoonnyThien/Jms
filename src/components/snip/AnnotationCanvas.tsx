@@ -42,9 +42,9 @@ export default function AnnotationCanvas({
   const [tool, setTool] = useState<AnnotationTool>('arrow');
   const [color, setColor] = useState<string>('#ef4444');
   const [strokeWidth, setStrokeWidth] = useState<number>(4);
-  const [draftItem, setDraftItem] = useState<AnnotationItem | null>(null);
   const [textPrompt, setTextPrompt] = useState<{ pt: Point2D; value: string } | null>(null);
   const drawingRef = useRef<AnnotationItem | null>(null);
+  const drawRafIdRef = useRef<number | null>(null);
 
   const redraw = useCallback(
     (activeDraft: AnnotationItem | null) => {
@@ -92,20 +92,29 @@ export default function AnnotationCanvas({
   useEffect(() => {
     if (!snapshotUrl) {
       bgImageRef.current = null;
-      redraw(draftItem);
+      redraw(drawingRef.current);
       return;
     }
     const img = new Image();
     img.onload = () => {
       bgImageRef.current = img;
-      redraw(draftItem);
+      redraw(drawingRef.current);
     };
     img.src = snapshotUrl;
   }, [snapshotUrl]);
 
   useEffect(() => {
-    redraw(draftItem);
-  }, [redraw, draftItem]);
+    redraw(drawingRef.current);
+  }, [redraw]);
+
+  useEffect(() => {
+    return () => {
+      if (drawRafIdRef.current !== null) {
+        window.cancelAnimationFrame(drawRafIdRef.current);
+        drawRafIdRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -156,7 +165,7 @@ export default function AnnotationCanvas({
       points: [pt],
     };
     drawingRef.current = nextItem;
-    setDraftItem(nextItem);
+    redraw(nextItem);
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -170,7 +179,12 @@ export default function AnnotationCanvas({
         ? { ...active, points: [...active.points, pt] }
         : { ...active, points: [active.points[0], pt] };
     drawingRef.current = updated;
-    setDraftItem(updated);
+    if (drawRafIdRef.current === null) {
+      drawRafIdRef.current = window.requestAnimationFrame(() => {
+        drawRafIdRef.current = null;
+        redraw(drawingRef.current);
+      });
+    }
   };
 
   const handlePointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -178,8 +192,11 @@ export default function AnnotationCanvas({
     if (!active) return;
     event.preventDefault();
     event.stopPropagation();
+    if (drawRafIdRef.current !== null) {
+      window.cancelAnimationFrame(drawRafIdRef.current);
+      drawRafIdRef.current = null;
+    }
     drawingRef.current = null;
-    setDraftItem(null);
     onChangeItems([...items, active]);
   };
 

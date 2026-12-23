@@ -25,7 +25,7 @@ import {
 } from '../utils/snipComposite';
 import { OcrProgressBanner } from './snip/OcrProgressBanner';
 import { SelectionBox } from './snip/SelectionBox';
-import { SpotlightMask } from './snip/SpotlightMask';
+import { SpotlightMask, type SpotlightMaskHandle } from './snip/SpotlightMask';
 import { WordSelectionLayer } from './snip/WordSelectionLayer';
 
 // Lazy-loaded only when the user actually clicks "Chú thích"
@@ -63,9 +63,13 @@ export function TextSnipOverlay({
   onPinImage,
   onCancel,
 }: TextSnipOverlayProps) {
-  const [cursor, setCursor] = useState<Point2D | null>(null);
-  const [dragStart, setDragStart] = useState<Point2D | null>(null);
-  const [dragCurrent, setDragCurrent] = useState<Point2D | null>(null);
+  const spotlightRef = useRef<SpotlightMaskHandle>(null);
+  const draftBoxRef = useRef<HTMLDivElement>(null);
+  const draftBadgeRef = useRef<HTMLDivElement>(null);
+  const dragStartRef = useRef<Point2D | null>(null);
+  const latestPointerRef = useRef<Point2D | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const lastDraftBadgeRef = useRef<string>('');
   const [activeRect, setActiveRect] = useState<SnipRect | null>(capturingRect);
   const [tooSmallHint, setTooSmallHint] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -108,15 +112,54 @@ export function TextSnipOverlay({
     });
   }, []);
 
+  const hideDraftDom = useCallback(() => {
+    if (draftBoxRef.current) {
+      draftBoxRef.current.style.opacity = '0';
+    }
+    if (draftBadgeRef.current) {
+      draftBadgeRef.current.style.opacity = '0';
+    }
+  }, []);
+
+  const cancelPendingRaf = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingRaf();
+    };
+  }, [cancelPendingRaf]);
+
+  useEffect(() => {
+    if (phase !== 'selecting') {
+      cancelPendingRaf();
+      dragStartRef.current = null;
+      latestPointerRef.current = null;
+      hideDraftDom();
+      spotlightRef.current?.setCursor(null);
+    }
+  }, [phase, cancelPendingRaf, hideDraftDom]);
+
   const handleResetSelection = useCallback(() => {
+    cancelPendingRaf();
+    dragStartRef.current = null;
+    latestPointerRef.current = null;
+    hideDraftDom();
+    spotlightRef.current?.setSelection(null);
     setActiveRect(null);
-    setDragStart(null);
-    setDragCurrent(null);
     setAnnotations([]);
     setRedoStack([]);
     setTooSmallHint(false);
     onPhaseChange('selecting');
-  }, [onPhaseChange]);
+  }, [onPhaseChange, cancelPendingRaf, hideDraftDom]);
+
+  const handleLiveRectChange = useCallback((next: SnipRect) => {
+    spotlightRef.current?.setSelection(next);
+  }, []);
 
   const handleCopyCroppedImage = useCallback(async () => {
     if (!activeRect) return;
@@ -205,16 +248,6 @@ export function TextSnipOverlay({
     };
   }, [phase, activeRect, onCancel, onPhaseChange, onRegionOcr]);
 
-  const draftRect: SnipRect | null = useMemo(() => {
-    if (!dragStart || !dragCurrent) return null;
-    return {
-      x: Math.round(Math.min(dragStart.x, dragCurrent.x)),
-      y: Math.round(Math.min(dragStart.y, dragCurrent.y)),
-      width: Math.round(Math.abs(dragCurrent.x - dragStart.x)),
-      height: Math.round(Math.abs(dragCurrent.y - dragStart.y)),
-    };
-  }, [dragStart, dragCurrent]);
-
   if (phase === 'capturing') {
     return (
       <>
@@ -222,7 +255,7 @@ export function TextSnipOverlay({
           <SpotlightMask
             snapshotUrl={snapshotUrl}
             selection={capturingRect}
-            cursor={null}
+            showCrosshair={false}
             hotkeyLabel=""
             tooSmallHint={false}
             showHint={false}
@@ -237,7 +270,36 @@ export function TextSnipOverlay({
     );
   }
 
-  const shownRect = phase === 'selecting' ? draftRect : activeRect;
+  const shownRect = phase === 'selecting' ? null : activeRect;
+
+  const updateDraftDom = (rect: SnipRect) => {
+    const visible = rect.width >= 2 || rect.height >= 2;
+    spotlightRef.current?.setSelection(visible ? rect : null);
+    const box = draftBoxRef.current;
+    if (box) {
+      box.style.transform = `translate3d(${rect.x}px, ${rect.y}px, 0)`;
+      box.style.width = `${rect.width}px`;
+      box.style.height = `${rect.height}px`;
+      box.style.opacity = visible ? '1' : '0';
+    }
+    const badge = draftBadgeRef.current;
+    if (badge) {
+      const bx = Math.max(8, Math.min(window.innerWidth - 120, rect.x));
+      const by =
+        rect.y > 30
+          ? rect.y - 26
+          : Math.min(window.innerHeight - 28, rect.y + rect.height + 6);
+      badge.style.transform = `translate3d(${bx}px, ${by}px, 0)`;
+      badge.style.opacity = visible ? '1' : '0';
+      if (visible) {
+        const label = `${rect.width} × ${rect.height} px`;
+        if (lastDraftBadgeRef.current !== label) {
+          lastDraftBadgeRef.current = label;
+          badge.textContent = label;
+        }
+      }
+    }
+  };
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (phase !== 'selecting') return;
@@ -248,11 +310,17 @@ export function TextSnipOverlay({
       return;
     }
     if (event.button !== 0) return;
-    setTooSmallHint(false);
+    if (tooSmallHint) setTooSmallHint(false);
     const pt = { x: event.clientX, y: event.clientY };
-    setDragStart(pt);
-    setDragCurrent(pt);
-    setCursor(pt);
+    dragStartRef.current = pt;
+    latestPointerRef.current = pt;
+    spotlightRef.current?.setCursor(null);
+    updateDraftDom({
+      x: Math.round(pt.x),
+      y: Math.round(pt.y),
+      width: 0,
+      height: 0,
+    });
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
@@ -261,34 +329,62 @@ export function TextSnipOverlay({
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    const pt = { x: event.clientX, y: event.clientY };
-    setCursor(pt);
-    if (phase === 'selecting' && dragStart) {
-      setDragCurrent(pt);
-    }
+    if (phase !== 'selecting') return;
+    latestPointerRef.current = { x: event.clientX, y: event.clientY };
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = window.requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      const pt = latestPointerRef.current;
+      if (!pt) return;
+      const start = dragStartRef.current;
+      if (start) {
+        const rect: SnipRect = {
+          x: Math.round(Math.min(start.x, pt.x)),
+          y: Math.round(Math.min(start.y, pt.y)),
+          width: Math.round(Math.abs(pt.x - start.x)),
+          height: Math.round(Math.abs(pt.y - start.y)),
+        };
+        updateDraftDom(rect);
+      } else {
+        spotlightRef.current?.setCursor(pt);
+      }
+    });
   };
 
   const handlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (phase !== 'selecting' || !dragStart) return;
+    if (phase !== 'selecting' || !dragStartRef.current) return;
     event.preventDefault();
     event.stopPropagation();
-    const x = Math.round(Math.min(dragStart.x, event.clientX));
-    const y = Math.round(Math.min(dragStart.y, event.clientY));
-    const width = Math.round(Math.abs(event.clientX - dragStart.x));
-    const height = Math.round(Math.abs(event.clientY - dragStart.y));
+    cancelPendingRaf();
+    const start = dragStartRef.current;
+    dragStartRef.current = null;
+    latestPointerRef.current = null;
+    hideDraftDom();
 
-    setDragStart(null);
-    setDragCurrent(null);
+    const x = Math.round(Math.min(start.x, event.clientX));
+    const y = Math.round(Math.min(start.y, event.clientY));
+    const width = Math.round(Math.abs(event.clientX - start.x));
+    const height = Math.round(Math.abs(event.clientY - start.y));
 
     if (width < 8 || height < 8) {
+      spotlightRef.current?.setSelection(null);
       setTooSmallHint(true);
       return;
     }
 
-    setActiveRect({ x, y, width, height });
+    const finalRect: SnipRect = { x, y, width, height };
+    spotlightRef.current?.setSelection(finalRect);
+    setActiveRect(finalRect);
     setAnnotations([]);
     setRedoStack([]);
     onPhaseChange('adjusting');
+  };
+
+  const handlePointerLeave = () => {
+    if (phase === 'selecting' && !dragStartRef.current) {
+      cancelPendingRaf();
+      spotlightRef.current?.setCursor(null);
+    }
   };
 
   const handleContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
@@ -307,12 +403,15 @@ export function TextSnipOverlay({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      onPointerLeave={handlePointerLeave}
       onContextMenu={handleContextMenu}
     >
       <SpotlightMask
+        ref={spotlightRef}
         snapshotUrl={snapshotUrl}
         selection={shownRect}
-        cursor={phase === 'selecting' ? cursor : null}
+        showCrosshair={phase === 'selecting'}
         hotkeyLabel={hotkeyLabel}
         tooSmallHint={tooSmallHint}
       />
@@ -322,6 +421,7 @@ export function TextSnipOverlay({
           rect={shownRect}
           interactive={true}
           isAnnotating={phase === 'annotating'}
+          onLiveRectChange={handleLiveRectChange}
           onChangeRect={setActiveRect}
           onRunOcr={() => onRegionOcr(shownRect)}
           onToggleAnnotate={() =>
@@ -350,28 +450,24 @@ export function TextSnipOverlay({
         </SelectionBox>
       )}
 
-      {/* Simple draft box border while dragging initial rectangle */}
-      {phase === 'selecting' && draftRect && (
+      {/* GPU-driven draft box & size badge while dragging initial rectangle (0 React re-renders) */}
+      {phase === 'selecting' && (
         <>
           <div
+            ref={draftBoxRef}
             className="snip-selection-box pointer-events-none"
             style={{
-              left: `${draftRect.x}px`,
-              top: `${draftRect.y}px`,
-              width: `${draftRect.width}px`,
-              height: `${draftRect.height}px`,
+              opacity: 0,
+              width: 0,
+              height: 0,
             }}
           />
           <div
+            ref={draftBadgeRef}
             data-testid="snip-size-badge"
-            className="fixed z-[100056] pointer-events-none px-2 py-0.5 rounded bg-[#0c0e18]/92 border border-sky-400/50 text-[10px] font-mono text-sky-100 shadow-lg"
-            style={{
-              left: `${Math.max(8, Math.min(window.innerWidth - 120, draftRect.x))}px`,
-              top: `${draftRect.y > 30 ? draftRect.y - 26 : draftRect.y + draftRect.height + 6}px`,
-            }}
-          >
-            {draftRect.width} × {draftRect.height} px
-          </div>
+            className="snip-gpu-layer fixed top-0 left-0 z-[100056] pointer-events-none px-2 py-0.5 rounded bg-[#0c0e18]/90 border border-sky-400/50 text-[10px] font-mono text-sky-100"
+            style={{ opacity: 0 }}
+          />
         </>
       )}
 

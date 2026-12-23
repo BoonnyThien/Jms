@@ -378,3 +378,27 @@
   ```bash
   git checkout main && git reset --hard 21adee7
   ```
+
+---
+
+## Phiên #18 — Làm nhẹ màn mờ Spotlight, tối ưu di chuột/kéo khung cắt text 60fps+ & Phát hành `v3.2.4` (`DONE`)
+* **Thời gian:** `2026-12-23 20:38 (+07:00)`
+* **Nhánh:** `main`
+* **Rollback To (Trước phiên):** `17b773b` (`v3.2.3`)
+* **Checkpoint (Code):** `eb4fe63`
+* **Trạng thái hiện tại:** `DONE`
+* **Tóm tắt thay đổi:**
+  * `src/components/snip/SpotlightMask.tsx`, `src/components/snip/WordSelectionLayer.tsx`, `src/index.css`:
+    * Giảm độ tối màn phủ mờ Spotlight từ `rgba(7, 10, 18, 0.52)` xuống **`rgba(7, 10, 18, 0.24)`** và `WordSelectionLayer` từ `/55` xuống **`/26`** để nhìn rõ chữ bên dưới trước khi kéo chọn.
+    * Thay `<svg><mask>` full-screen bằng 1 lớp `<div>` dùng `clip-path: path(...)` tăng tốc GPU (tách ảnh freeze-frame, màn phủ và đường crosshair thành các compositor layer riêng).
+  * `src/components/TextSnipOverlay.tsx`, `src/components/snip/SelectionBox.tsx`, `src/components/snip/AnnotationCanvas.tsx`, `src/App.tsx`:
+    * Loại bỏ React `setState` theo từng sự kiện `pointermove` thô: dùng **direct DOM refs + `requestAnimationFrame` + `translate3d`** cho crosshair, khung kéo chọn nháp, di chuyển/resize 8 tay nắm (0 React re-render khi di chuột/kéo khung).
+    * Tự ẩn tạm thanh công cụ nổi (`backdrop-filter: blur`) trong lúc kéo/resize khung cắt; gom nét vẽ chú thích qua `rAF`; tránh gọi lặp IPC `beginTextSnip()` khi chuyển giữa `selecting`/`adjusting`/`annotating`.
+  * Đồng bộ nâng phiên bản lên **`3.2.4`** tại `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json` và phát hành tag **`v3.2.4`**.
+* **Kiểm tra:**
+  * `npm run build` (`tsc --noEmit && vite build`): **`0` lỗi**.
+  * `cargo check --manifest-path src-tauri/Cargo.toml` & build Windows release Tauri `3.2.4`.
+* **Lệnh khôi phục `main` về `v3.2.3` (nếu cần):**
+  ```bash
+  git checkout main && git reset --hard 17b773b
+  ```
